@@ -118,6 +118,7 @@ fn gen_reducers_rs(analyzed: &AnalyzedSchema) -> String {
         "//! 由 sheetdb-compiler 自动生成的事务 Reducer、公式计算与 O(1) IVM 维护。\n"
     )
     .unwrap();
+    writeln!(out, "#![allow(dead_code, unused_mut, unused_parens, unused_variables)]\n").unwrap();
     writeln!(out, "use spacetimedb::{{reducer, ReducerContext, Table}};").unwrap();
     writeln!(out, "use crate::tables::*;").unwrap();
     writeln!(out).unwrap();
@@ -241,8 +242,8 @@ fn gen_ivm_helpers(analyzed: &AnalyzedSchema, binding: &IvmBinding, out: &mut St
 
     writeln!(
         out,
-        "/// 计算单条 `{}` 行对 `{}[{}]` 的增量贡献。",
-        binding.source_table, binding.target_table, binding.target_col
+        "/// [{:?} O(1) IVM] 计算单条 `{}` 行对 `{}[{}]` 的群增量贡献。",
+        binding.algebraic_class, binding.source_table, binding.target_table, binding.target_col
     )
     .unwrap();
     writeln!(out, "fn {fn_delta}(row: &{src_struct}) -> i64 {{").unwrap();

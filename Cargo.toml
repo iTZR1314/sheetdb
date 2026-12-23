@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sheetdb-algebra",
     "crates/sheetdb-ir",
     "crates/sheetdb-compiler",
     "crates/sheetdb-sync",
@@ -21,5 +22,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 
+sheetdb-algebra = { path = "crates/sheetdb-algebra" }
 sheetdb-ir = { path = "crates/sheetdb-ir" }
 sheetdb-compiler = { path = "crates/sheetdb-compiler" }

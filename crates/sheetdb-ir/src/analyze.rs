@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use sheetdb_algebra::AlgebraicClass;
 use thiserror::Error;
 
 use crate::formula::{BinOp, Expr, FormulaError, Literal, UnaryOp, parse_formula};
@@ -42,6 +43,8 @@ pub struct IvmBinding {
     pub source_table: String,
     pub source_key_col: String,
     pub target_key_col: String,
+    /// 该聚合所属的抽象代数结构（决定 O(1) 逆元增量或索引回查策略）。
+    pub algebraic_class: AlgebraicClass,
     pub terms: Vec<IvmTerm>,
 }
 
@@ -510,6 +513,7 @@ fn extract_ivm_binding(
         source_table,
         source_key_col,
         target_key_col,
+        algebraic_class: AlgebraicClass::AbelianGroup,
         terms,
     })
 }

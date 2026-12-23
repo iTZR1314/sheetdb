@@ -10,8 +10,9 @@
 ```text
 sheetdb/
 ├── crates/
+│   ├── sheetdb-algebra/   # 抽象代数底座：幺半群、交换群、半环、Z-Set 自由交换群与离散莱布尼茨法则
 │   ├── sheetdb-ir/        # 核心 IR、公式词法/语法 AST、类型检查、依赖图与 Schema Diff
-│   ├── sheetdb-compiler/  # .xlsx 解析、IVM 增量物化分析、SpacetimeDB 2.x Rust 代码生成
+│   ├── sheetdb-compiler/  # .xlsx 解析、代数驱动 IVM 增量物化、SpacetimeDB 2.x Rust 代码生成
 │   └── sheetdb-sync/      # 双向同步状态机与 GridCraft Control Channel 协议骨架（Milestone 2）
 ├── apps/
 │   └── sheetdb-cli/       # CLI：init-sample / check / compile / build

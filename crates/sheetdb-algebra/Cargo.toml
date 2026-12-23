@@ -1,0 +1,9 @@
+[package]
+name = "sheetdb-algebra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SheetDB 的抽象代数核心底座：幺半群、交换群、半环、Z-Set 自由交换群与离散微积分增量算子"
+
+[dependencies]
+serde.workspace = true

@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+sheetdb-algebra.workspace = true
 thiserror.workspace = true

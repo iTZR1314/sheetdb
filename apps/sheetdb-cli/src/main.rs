@@ -149,10 +149,11 @@ fn print_analysis_summary(analyzed: &sheetdb_ir::AnalyzedSchema) {
     println!("IVM 增量物化绑定：{} 条", analyzed.ivm_bindings.len());
     for b in &analyzed.ivm_bindings {
         println!(
-            "  - {}[{}] <- {} (分组键 {} = {}, {} 项)",
+            "  - {}[{}] <- {} (代数类 {:?}, 分组键 {} = {}, {} 项)",
             b.target_table,
             b.target_col,
             b.source_table,
+            b.algebraic_class,
             b.source_key_col,
             b.target_key_col,
             b.terms.len()
