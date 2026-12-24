@@ -1,81 +1,83 @@
 //! SheetDB 抽象代数核心库：为增量物化（IVM）、跨表联动与双向同步提供严格的数学公理保障。
 
+#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
+
 pub mod aggregates;
 pub mod traits;
 pub mod zset;
 
-pub use aggregates::{AlgebraicClass, AvgGroup, CountGroup, MaxMonoid, MinMonoid, SumGroup};
-pub use traits::{AbelianGroup, JoinSemilattice, Monoid, Semigroup, Semiring};
-pub use zset::{ZSet, bilinear_mul_delta};
+pub use aggregates::{代数类别, 均值群, 最大值幺半群, 最小值幺半群, 求和群, 计数群};
+pub use traits::{交换群, 半环, 半群, 并半格, 幺半群};
+pub use zset::{双线性乘积增量, 整数权重集};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn zset_满足交换群公理与增量同态定理() {
-        // 模拟入库/出库流水表 S
-        let mut s = ZSet::empty();
-        s.add_weight(("SKU-001", "IN", 200_i64), 1);
-        s.add_weight(("SKU-001", "OUT", 30_i64), 1);
+    fn 整数权重集满足交换群公理与增量同态定理() {
+        // 模拟入库/出库流水表 状态集
+        let mut 状态集 = 整数权重集::空集();
+        状态集.增减权重(("SKU-001", "IN", 200_i64), 1);
+        状态集.增减权重(("SKU-001", "OUT", 30_i64), 1);
 
         // 变更 Δ：把出库 30 改为 50，再新增一笔入库 100
-        let delta = ZSet::update(("SKU-001", "OUT", 30_i64), ("SKU-001", "OUT", 50_i64))
-            .combine(&ZSet::singleton(("SKU-001", "IN", 100_i64), 1));
+        let 增量集 = 整数权重集::行修改(("SKU-001", "OUT", 30_i64), ("SKU-001", "OUT", 50_i64))
+            .合并(&整数权重集::单元素(("SKU-001", "IN", 100_i64), 1));
 
-        let lift = |row: &(&str, &str, i64), w: i64| -> SumGroup {
-            let signed = if row.1 == "IN" { row.2 } else { -row.2 };
-            SumGroup(signed * w)
+        let 提升 = |行: &(&str, &str, i64), 权重: i64| -> 求和群 {
+            let 带符号数量 = if 行.1 == "IN" { 行.2 } else { -行.2 };
+            求和群(带符号数量 * 权重)
         };
 
-        // 验证核心增量同态定理：eval(S + Δ) == eval(S) ⊕ eval(Δ)
-        let full_after = s.combine(&delta).aggregate_group(lift);
-        let inc_after = s.aggregate_group(lift).combine(&delta.aggregate_group(lift));
-        assert_eq!(full_after, inc_after);
-        assert_eq!(full_after, SumGroup(250));
+        // 验证核心增量同态定理：求值(S + Δ) == 求值(S) ⊕ 求值(Δ)
+        let 全量结果 = 状态集.合并(&增量集).群聚合(提升);
+        let 增量结果 = 状态集.群聚合(提升).合并(&增量集.群聚合(提升));
+        assert_eq!(全量结果, 增量结果);
+        assert_eq!(全量结果, 求和群(250));
 
         // 验证逆元消去律（撤销/红冲）：(S + Δ) + (-Δ) == S
-        assert_eq!(s.combine(&delta).combine(&delta.negate()), s);
+        assert_eq!(状态集.合并(&增量集).合并(&增量集.取逆()), 状态集);
     }
 
     #[test]
-    fn 均值直积群支持_o1_插入修改删除() {
-        let mut s = ZSet::empty();
-        s.add_weight(100_i64, 1);
-        s.add_weight(200_i64, 1);
-        s.add_weight(300_i64, 1);
+    fn 均值直积群支持常数阶插入修改删除() {
+        let mut 状态集 = 整数权重集::空集();
+        状态集.增减权重(100_i64, 1);
+        状态集.增减权重(200_i64, 1);
+        状态集.增减权重(300_i64, 1);
 
-        let lift = |v: &i64, w: i64| AvgGroup::single(*v, w);
-        let base = s.aggregate_group(lift);
-        assert_eq!(base.average_i64(), 200);
+        let 提升 = |值: &i64, 权重: i64| 均值群::单条(*值, 权重);
+        let 基准 = 状态集.群聚合(提升);
+        assert_eq!(基准.整数均值(), 200);
 
         // 删除 300，新增 500：直接 O(1) 增量合并
-        let delta = ZSet::update(300_i64, 500_i64);
-        let inc = base.combine(&delta.aggregate_group(lift));
-        let full = s.combine(&delta).aggregate_group(lift);
-        assert_eq!(inc, full);
-        assert_eq!(inc.average_i64(), 266);
+        let 增量集 = 整数权重集::行修改(300_i64, 500_i64);
+        let 增量结果 = 基准.合并(&增量集.群聚合(提升));
+        let 全量结果 = 状态集.合并(&增量集).群聚合(提升);
+        assert_eq!(增量结果, 全量结果);
+        assert_eq!(增量结果.整数均值(), 266);
     }
 
     #[test]
     fn 离散莱布尼茨法则精确等于全量重算() {
-        let (on_hand, d_on_hand) = (200_i64, -30_i64);
-        let (cost_price, d_cost) = (900_i64, 50_i64);
+        let (当前库存, 库存变化) = (200_i64, -30_i64);
+        let (成本价, 成本变化) = (900_i64, 50_i64);
 
-        let old_val = on_hand * cost_price;
-        let new_val = (on_hand + d_on_hand) * (cost_price + d_cost);
-        let delta_val = bilinear_mul_delta(on_hand, d_on_hand, cost_price, d_cost);
-        assert_eq!(old_val + delta_val, new_val);
+        let 旧金额 = 当前库存 * 成本价;
+        let 新金额 = (当前库存 + 库存变化) * (成本价 + 成本变化);
+        let 金额增量 = 双线性乘积增量(当前库存, 库存变化, 成本价, 成本变化);
+        assert_eq!(旧金额 + 金额增量, 新金额);
     }
 
     #[test]
     fn 有序幺半群满足并半格幂等律与结合律() {
-        let a = MinMonoid(Some(10));
-        let b = MinMonoid(Some(5));
-        let c = MinMonoid(Some(20));
-        assert_eq!(a.join(&a), a); // 幂等
-        assert_eq!(a.join(&b), b.join(&a)); // 交换
-        assert_eq!(a.join(&b).join(&c), a.join(&b.join(&c))); // 结合
-        assert_eq!(a.combine(&MinMonoid::identity()), a); // 单位元
+        let 甲 = 最小值幺半群(Some(10));
+        let 乙 = 最小值幺半群(Some(5));
+        let 丙 = 最小值幺半群(Some(20));
+        assert_eq!(甲.并(&甲), 甲); // 幂等
+        assert_eq!(甲.并(&乙), 乙.并(&甲)); // 交换
+        assert_eq!(甲.并(&乙).并(&丙), 甲.并(&乙.并(&丙))); // 结合
+        assert_eq!(甲.合并(&最小值幺半群::单位元()), 甲); // 单位元
     }
 }

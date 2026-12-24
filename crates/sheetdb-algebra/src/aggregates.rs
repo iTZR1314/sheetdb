@@ -2,187 +2,186 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::traits::{AbelianGroup, JoinSemilattice, Monoid, Semigroup};
+use crate::traits::{交换群, 半群, 并半格, 幺半群};
 
 /// 聚合公式的抽象代数分类，直接决定 `sheetdb-compiler` 生成的增量维护策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlgebraicClass {
+pub enum 代数类别 {
     /// 交换群（有逆元）：`SUMIFS` / `COUNTIFS` → O(1) 加减增量维护。
-    AbelianGroup,
-    /// 群直积（分量成群 + 同态投影）：`AVERAGEIFS` → O(1) 维护 `(sum, count)` 并投影 `sum / count`。
-    ProductGroup,
+    交换群,
+    /// 群直积（分量成群 + 同态投影）：`AVERAGEIFS` → O(1) 维护 `(总和, 计数)` 并投影 `总和 / 计数`。
+    直积群,
     /// 有序幺半群（无逆元）：`MINIFS` / `MAXIFS` → 插入 O(1)，删除通过 B-Tree 索引回查 O(log N)。
-    OrderMonoid,
+    有序幺半群,
 }
 
-impl AlgebraicClass {
+impl 代数类别 {
     /// 根据 Excel 函数名返回对应的抽象代数分类。
-    pub fn for_function(name: &str) -> Option<Self> {
-        match name.to_ascii_uppercase().as_str() {
-            "SUM" | "SUMIFS" | "COUNT" | "COUNTIFS" => Some(Self::AbelianGroup),
-            "AVERAGE" | "AVERAGEIFS" => Some(Self::ProductGroup),
-            "MIN" | "MINIFS" | "MAX" | "MAXIFS" => Some(Self::OrderMonoid),
+    pub fn 按函数名识别(函数名: &str) -> Option<Self> {
+        match 函数名.to_ascii_uppercase().as_str() {
+            "SUM" | "SUMIFS" | "COUNT" | "COUNTIFS" => Some(Self::交换群),
+            "AVERAGE" | "AVERAGEIFS" => Some(Self::直积群),
+            "MIN" | "MINIFS" | "MAX" | "MAXIFS" => Some(Self::有序幺半群),
             _ => None,
         }
     }
 
-    pub fn supports_o1_delete(self) -> bool {
-        matches!(self, Self::AbelianGroup | Self::ProductGroup)
+    pub fn 支持常数阶删除(self) -> bool {
+        matches!(self, Self::交换群 | Self::直积群)
     }
 }
 
 /// 求和交换群 `(i64, +, 0, -)`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct SumGroup(pub i64);
+pub struct 求和群(pub i64);
 
-impl Semigroup for SumGroup {
-    fn combine(&self, other: &Self) -> Self {
-        Self(self.0 + other.0)
+impl 半群 for 求和群 {
+    fn 合并(&self, 另一项: &Self) -> Self {
+        Self(self.0 + 另一项.0)
     }
 }
 
-impl Monoid for SumGroup {
-    fn identity() -> Self {
+impl 幺半群 for 求和群 {
+    fn 单位元() -> Self {
         Self(0)
     }
 }
 
-impl AbelianGroup for SumGroup {
-    fn negate(&self) -> Self {
+impl 交换群 for 求和群 {
+    fn 取逆(&self) -> Self {
         Self(-self.0)
     }
 }
 
 /// 计数交换群 `(i64, +, 0, -)`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CountGroup(pub i64);
+pub struct 计数群(pub i64);
 
-impl Semigroup for CountGroup {
-    fn combine(&self, other: &Self) -> Self {
-        Self(self.0 + other.0)
+impl 半群 for 计数群 {
+    fn 合并(&self, 另一项: &Self) -> Self {
+        Self(self.0 + 另一项.0)
     }
 }
 
-impl Monoid for CountGroup {
-    fn identity() -> Self {
+impl 幺半群 for 计数群 {
+    fn 单位元() -> Self {
         Self(0)
     }
 }
 
-impl AbelianGroup for CountGroup {
-    fn negate(&self) -> Self {
+impl 交换群 for 计数群 {
+    fn 取逆(&self) -> Self {
         Self(-self.0)
     }
 }
 
-/// 均值直积交换群 `(Sum, Count) ∈ (i64, +) × (i64, +)`。
+/// 均值直积交换群 `(总和, 计数) ∈ (i64, +) × (i64, +)`。
 ///
-/// 均值本身不满足结合律与逆元，但提升到直积群 `(sum, count)` 后即成为严格交换群，
-/// 最终结果通过同态投影 `average_i64()` / `average_f64()` 读出。
+/// 均值本身不满足结合律与逆元，但提升到直积群 `(总和, 计数)` 后即成为严格交换群，
+/// 最终结果通过同态投影 `整数均值()` / `浮点均值()` 读出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct AvgGroup {
-    pub sum: i64,
-    pub count: i64,
+pub struct 均值群 {
+    pub 总和: i64,
+    pub 计数: i64,
 }
 
-impl AvgGroup {
-    pub fn single(value: i64, weight: i64) -> Self {
+impl 均值群 {
+    pub fn 单条(数值: i64, 权重: i64) -> Self {
         Self {
-            sum: value * weight,
-            count: weight,
+            总和: 数值 * 权重,
+            计数: 权重,
         }
     }
 
-    pub fn average_i64(&self) -> i64 {
-        if self.count == 0 {
+    pub fn 整数均值(&self) -> i64 {
+        if self.计数 == 0 {
             0
         } else {
-            self.sum / self.count
+            self.总和 / self.计数
         }
     }
 
-    pub fn average_f64(&self) -> f64 {
-        if self.count == 0 {
+    pub fn 浮点均值(&self) -> f64 {
+        if self.计数 == 0 {
             0.0
         } else {
-            self.sum as f64 / self.count as f64
+            self.总和 as f64 / self.计数 as f64
         }
     }
 }
 
-impl Semigroup for AvgGroup {
-    fn combine(&self, other: &Self) -> Self {
+impl 半群 for 均值群 {
+    fn 合并(&self, 另一项: &Self) -> Self {
         Self {
-            sum: self.sum + other.sum,
-            count: self.count + other.count,
+            总和: self.总和 + 另一项.总和,
+            计数: self.计数 + 另一项.计数,
         }
     }
 }
 
-impl Monoid for AvgGroup {
-    fn identity() -> Self {
-        Self { sum: 0, count: 0 }
+impl 幺半群 for 均值群 {
+    fn 单位元() -> Self {
+        Self { 总和: 0, 计数: 0 }
     }
 }
 
-impl AbelianGroup for AvgGroup {
-    fn negate(&self) -> Self {
+impl 交换群 for 均值群 {
+    fn 取逆(&self) -> Self {
         Self {
-            sum: -self.sum,
-            count: -self.count,
+            总和: -self.总和,
+            计数: -self.计数,
         }
     }
 }
 
 /// 最小值有序幺半群（无逆元，同时构成并半格）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MinMonoid(pub Option<i64>);
+pub struct 最小值幺半群(pub Option<i64>);
 
-impl Semigroup for MinMonoid {
-    fn combine(&self, other: &Self) -> Self {
-        match (self.0, other.0) {
-            (Some(a), Some(b)) => Self(Some(a.min(b))),
-            (Some(a), None) | (None, Some(a)) => Self(Some(a)),
+impl 半群 for 最小值幺半群 {
+    fn 合并(&self, 另一项: &Self) -> Self {
+        match (self.0, 另一项.0) {
+            (Some(甲), Some(乙)) => Self(Some(甲.min(乙))),
+            (Some(甲), None) | (None, Some(甲)) => Self(Some(甲)),
             (None, None) => Self(None),
         }
     }
 }
 
-impl Monoid for MinMonoid {
-    fn identity() -> Self {
+impl 幺半群 for 最小值幺半群 {
+    fn 单位元() -> Self {
         Self(None)
     }
 }
 
-impl JoinSemilattice for MinMonoid {
-    fn join(&self, other: &Self) -> Self {
-        self.combine(other)
+impl 并半格 for 最小值幺半群 {
+    fn 并(&self, 另一项: &Self) -> Self {
+        self.合并(另一项)
     }
 }
 
 /// 最大值有序幺半群（无逆元，同时构成并半格）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MaxMonoid(pub Option<i64>);
+pub struct 最大值幺半群(pub Option<i64>);
 
-impl Semigroup for MaxMonoid {
-    fn combine(&self, other: &Self) -> Self {
-        match (self.0, other.0) {
-            (Some(a), Some(b)) => Self(Some(a.max(b))),
-            (Some(a), None) | (None, Some(a)) => Self(Some(a)),
+impl 半群 for 最大值幺半群 {
+    fn 合并(&self, 另一项: &Self) -> Self {
+        match (self.0, 另一项.0) {
+            (Some(甲), Some(乙)) => Self(Some(甲.max(乙))),
+            (Some(甲), None) | (None, Some(甲)) => Self(Some(甲)),
             (None, None) => Self(None),
         }
     }
 }
 
-impl Monoid for MaxMonoid {
-    fn identity() -> Self {
+impl 幺半群 for 最大值幺半群 {
+    fn 单位元() -> Self {
         Self(None)
     }
 }
 
-impl JoinSemilattice for MaxMonoid {
-    fn join(&self, other: &Self) -> Self {
-        self.combine(other)
+impl 并半格 for 最大值幺半群 {
+    fn 并(&self, 另一项: &Self) -> Self {
+        self.合并(另一项)
     }
 }

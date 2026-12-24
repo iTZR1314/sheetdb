@@ -6,43 +6,43 @@ use anyhow::{Context, Result};
 use rust_xlsxwriter::{Color, Format, Workbook};
 
 /// 写出精简进销存示例工作簿（Products + StockMoves + Inventory + _SheetDB）。
-pub fn write_inventory_sample_xlsx(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建目录 {}", parent.display()))?;
+pub fn 写出进销存示例工作簿(路径: &Path) -> Result<()> {
+    if let Some(父目录) = 路径.parent() {
+        if !父目录.as_os_str().is_empty() {
+            std::fs::create_dir_all(父目录)
+                .with_context(|| format!("无法创建目录 {}", 父目录.display()))?;
         }
     }
 
-    let mut wb = Workbook::new();
-    let header_fmt = Format::new()
+    let mut 工作簿 = Workbook::new();
+    let 表头样式 = Format::new()
         .set_bold()
         .set_background_color(Color::RGB(0xE8EEF5));
 
     // 1. Products
     {
-        let ws = wb.add_worksheet().set_name("Products")?;
-        let headers = ["sku", "name", "unit_price", "cost_price", "safety_stock"];
-        for (c, h) in headers.iter().enumerate() {
-            ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
+        let 工作表 = 工作簿.add_worksheet().set_name("Products")?;
+        let 表头 = ["sku", "name", "unit_price", "cost_price", "safety_stock"];
+        for (列号, 标题) in 表头.iter().enumerate() {
+            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
         }
-        ws.write_string(1, 0, "SKU-001")?;
-        ws.write_string(1, 1, "304不锈钢螺栓")?;
-        ws.write_number(1, 2, 1500.0)?;
-        ws.write_number(1, 3, 900.0)?;
-        ws.write_number(1, 4, 100.0)?;
+        工作表.write_string(1, 0, "SKU-001")?;
+        工作表.write_string(1, 1, "304不锈钢螺栓")?;
+        工作表.write_number(1, 2, 1500.0)?;
+        工作表.write_number(1, 3, 900.0)?;
+        工作表.write_number(1, 4, 100.0)?;
 
-        ws.write_string(2, 0, "SKU-002")?;
-        ws.write_string(2, 1, "工业密封圈")?;
-        ws.write_number(2, 2, 800.0)?;
-        ws.write_number(2, 3, 450.0)?;
-        ws.write_number(2, 4, 50.0)?;
+        工作表.write_string(2, 0, "SKU-002")?;
+        工作表.write_string(2, 1, "工业密封圈")?;
+        工作表.write_number(2, 2, 800.0)?;
+        工作表.write_number(2, 3, 450.0)?;
+        工作表.write_number(2, 4, 50.0)?;
     }
 
     // 2. StockMoves
     {
-        let ws = wb.add_worksheet().set_name("StockMoves")?;
-        let headers = [
+        let 工作表 = 工作簿.add_worksheet().set_name("StockMoves")?;
+        let 表头 = [
             "move_id",
             "direction",
             "sku",
@@ -51,36 +51,36 @@ pub fn write_inventory_sample_xlsx(path: &Path) -> Result<()> {
             "amount",
             "status",
         ];
-        for (c, h) in headers.iter().enumerate() {
-            ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
+        for (列号, 标题) in 表头.iter().enumerate() {
+            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
         }
-        ws.write_number(1, 0, 1.0)?;
-        ws.write_string(1, 1, "IN")?;
-        ws.write_string(1, 2, "SKU-001")?;
-        ws.write_number(1, 3, 200.0)?;
-        ws.write_number(1, 4, 1500.0)?;
-        ws.write_number(1, 5, 300000.0)?;
-        ws.write_string(1, 6, "APPROVED")?;
+        工作表.write_number(1, 0, 1.0)?;
+        工作表.write_string(1, 1, "IN")?;
+        工作表.write_string(1, 2, "SKU-001")?;
+        工作表.write_number(1, 3, 200.0)?;
+        工作表.write_number(1, 4, 1500.0)?;
+        工作表.write_number(1, 5, 300000.0)?;
+        工作表.write_string(1, 6, "APPROVED")?;
     }
 
     // 3. Inventory
     {
-        let ws = wb.add_worksheet().set_name("Inventory")?;
-        let headers = ["sku", "product_name", "on_hand", "stock_value", "alert"];
-        for (c, h) in headers.iter().enumerate() {
-            ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
+        let 工作表 = 工作簿.add_worksheet().set_name("Inventory")?;
+        let 表头 = ["sku", "product_name", "on_hand", "stock_value", "alert"];
+        for (列号, 标题) in 表头.iter().enumerate() {
+            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
         }
-        ws.write_string(1, 0, "SKU-001")?;
-        ws.write_string(1, 1, "304不锈钢螺栓")?;
-        ws.write_number(1, 2, 200.0)?;
-        ws.write_number(1, 3, 180000.0)?;
-        ws.write_string(1, 4, "OK")?;
+        工作表.write_string(1, 0, "SKU-001")?;
+        工作表.write_string(1, 1, "304不锈钢螺栓")?;
+        工作表.write_number(1, 2, 200.0)?;
+        工作表.write_number(1, 3, 180000.0)?;
+        工作表.write_string(1, 4, "OK")?;
     }
 
     // 4. _SheetDB（系统元数据与公式规则表）
     {
-        let ws = wb.add_worksheet().set_name("_SheetDB")?;
-        let headers = [
+        let 工作表 = 工作簿.add_worksheet().set_name("_SheetDB")?;
+        let 表头 = [
             "table_name",
             "column",
             "col_type",
@@ -89,11 +89,11 @@ pub fn write_inventory_sample_xlsx(path: &Path) -> Result<()> {
             "formula_or_rule",
             "note",
         ];
-        for (c, h) in headers.iter().enumerate() {
-            ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
+        for (列号, 标题) in 表头.iter().enumerate() {
+            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
         }
 
-        let rows: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
+        let 元数据行: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
             ("Products", "sku", "string", "pk", "input", "", "商品编码主键"),
             ("Products", "name", "string", "col", "input", "", "商品名称"),
             ("Products", "unit_price", "i64", "col", "input", "", "售价（分）"),
@@ -205,19 +205,20 @@ pub fn write_inventory_sample_xlsx(path: &Path) -> Result<()> {
             ),
         ];
 
-        for (i, r) in rows.iter().enumerate() {
-            let row = (i + 1) as u32;
-            ws.write_string(row, 0, r.0)?;
-            ws.write_string(row, 1, r.1)?;
-            ws.write_string(row, 2, r.2)?;
-            ws.write_string(row, 3, r.3)?;
-            ws.write_string(row, 4, r.4)?;
-            ws.write_string(row, 5, r.5)?;
-            ws.write_string(row, 6, r.6)?;
+        for (序号, 行数据) in 元数据行.iter().enumerate() {
+            let 行号 = (序号 + 1) as u32;
+            工作表.write_string(行号, 0, 行数据.0)?;
+            工作表.write_string(行号, 1, 行数据.1)?;
+            工作表.write_string(行号, 2, 行数据.2)?;
+            工作表.write_string(行号, 3, 行数据.3)?;
+            工作表.write_string(行号, 4, 行数据.4)?;
+            工作表.write_string(行号, 5, 行数据.5)?;
+            工作表.write_string(行号, 6, 行数据.6)?;
         }
     }
 
-    wb.save(path)
-        .with_context(|| format!("无法保存示例工作簿 {}", path.display()))?;
+    工作簿
+        .save(路径)
+        .with_context(|| format!("无法保存示例工作簿 {}", 路径.display()))?;
     Ok(())
 }

@@ -4,102 +4,99 @@ use serde::{Deserialize, Serialize};
 
 /// 错误定位信息（用于把编译期或校验错误精准指回表格位置）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceLoc {
-    pub sheet: String,
-    pub target: String,
+pub struct 源码位置 {
+    pub 工作表: String,
+    pub 目标: String,
 }
 
-impl std::fmt::Display for SourceLoc {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}[{}]", self.sheet, self.target)
+impl std::fmt::Display for 源码位置 {
+    fn fmt(&self, 格式化器: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(格式化器, "{}[{}]", self.工作表, self.目标)
     }
 }
 
 /// V1 支持的强类型列类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnType {
-    String,
-    I64,
-    U64,
-    F64,
-    Bool,
+pub enum 列类型 {
+    字符串,
+    整数64,
+    无符号64,
+    浮点64,
+    布尔,
 }
 
-impl ColumnType {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "string" | "str" | "text" => Some(Self::String),
-            "i64" | "int" | "integer" => Some(Self::I64),
-            "u64" | "uint" => Some(Self::U64),
-            "f64" | "float" | "number" | "decimal" => Some(Self::F64),
-            "bool" | "boolean" => Some(Self::Bool),
+impl 列类型 {
+    pub fn 解析(原始文本: &str) -> Option<Self> {
+        match 原始文本.trim().to_ascii_lowercase().as_str() {
+            "string" | "str" | "text" | "字符串" => Some(Self::字符串),
+            "i64" | "int" | "integer" | "整数" => Some(Self::整数64),
+            "u64" | "uint" | "无符号整数" => Some(Self::无符号64),
+            "f64" | "float" | "number" | "decimal" | "浮点" => Some(Self::浮点64),
+            "bool" | "boolean" | "布尔" => Some(Self::布尔),
             _ => None,
         }
     }
 
-    pub fn rust_type(self) -> &'static str {
+    pub fn rust类型名(self) -> &'static str {
         match self {
-            Self::String => "String",
-            Self::I64 => "i64",
-            Self::U64 => "u64",
-            Self::F64 => "f64",
-            Self::Bool => "bool",
+            Self::字符串 => "String",
+            Self::整数64 => "i64",
+            Self::无符号64 => "u64",
+            Self::浮点64 => "f64",
+            Self::布尔 => "bool",
         }
     }
 
-    pub fn is_numeric(self) -> bool {
-        matches!(self, Self::I64 | Self::U64 | Self::F64)
+    pub fn 是否数值(self) -> bool {
+        matches!(self, Self::整数64 | Self::无符号64 | Self::浮点64)
     }
 }
 
 /// 列在表中的角色。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnRole {
-    /// 普通主键（由调用方指定，如 SKU）。
-    Pk,
+pub enum 列角色 {
+    /// 普通主键（由调用方指定，如商品编码）。
+    主键,
     /// 自增主键（仅允许 u64，写入时传 0 表示新建）。
-    PkAuto,
+    自增主键,
     /// 普通业务列。
-    Col,
+    普通列,
 }
 
 /// 列的数据写入与计算模式。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnMode {
+pub enum 列模式 {
     /// 人工输入字段。
-    Input,
+    输入,
     /// 创建时执行一次公式并固化落库，后续上游变更不回溯。
-    Snapshot,
+    快照,
     /// 实时响应式公式（本表或上游表变更时同一事务内重算）。
-    Reactive,
-    /// 增量物化聚合列（如 SUMIFS / COUNTIFS），编译为 O(1) delta 维护。
-    IvmSum,
+    响应式,
+    /// 增量物化聚合列（如 SUMIFS / COUNTIFS），编译为 O(1) 增量维护。
+    增量聚合,
     /// 主键由另一张主表自动同步建档（如 Inventory[sku] 跟随 Products[sku]）。
-    KeyFrom {
-        source_table: String,
-        source_col: String,
+    跟随主键 {
+        源表名: String,
+        源列名: String,
     },
 }
 
-impl ColumnMode {
-    pub fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim();
-        if let Some(rest) = s.strip_prefix("key_from:") {
-            let (table, col_part) = rest.split_once('[')?;
-            let col = col_part.strip_suffix(']')?;
-            return Some(Self::KeyFrom {
-                source_table: table.trim().to_string(),
-                source_col: col.trim().to_string(),
+impl 列模式 {
+    pub fn 解析(原始文本: &str) -> Option<Self> {
+        let 文本 = 原始文本.trim();
+        if let Some(剩余) = 文本.strip_prefix("key_from:") {
+            let (表名, 列部分) = 剩余.split_once('[')?;
+            let 列名 = 列部分.strip_suffix(']')?;
+            return Some(Self::跟随主键 {
+                源表名: 表名.trim().to_string(),
+                源列名: 列名.trim().to_string(),
             });
         }
-        match s.to_ascii_lowercase().as_str() {
-            "input" => Some(Self::Input),
-            "snapshot" => Some(Self::Snapshot),
-            "reactive" => Some(Self::Reactive),
-            "ivm_sum" | "ivm" => Some(Self::IvmSum),
+        match 文本.to_ascii_lowercase().as_str() {
+            "input" | "输入" => Some(Self::输入),
+            "snapshot" | "快照" => Some(Self::快照),
+            "reactive" | "响应式" => Some(Self::响应式),
+            "ivm_sum" | "ivm" | "增量聚合" => Some(Self::增量聚合),
             _ => None,
         }
     }
@@ -107,104 +104,116 @@ impl ColumnMode {
 
 /// 单个列定义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColumnSpec {
-    pub name: String,
-    pub col_type: ColumnType,
-    pub role: ColumnRole,
-    pub mode: ColumnMode,
+pub struct 列定义 {
+    pub 列名: String,
+    pub 类型: 列类型,
+    pub 角色: 列角色,
+    pub 模式: 列模式,
     /// 原始表格公式（如 `=[@qty] * [@unit_price]`），仅公式列有值。
-    pub formula: Option<String>,
+    pub 公式: Option<String>,
     /// 备注说明。
-    pub note: Option<String>,
+    pub 备注: Option<String>,
 }
 
 /// 表级校验或锁定规则。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleSpec {
-    pub name: String,
-    pub kind: RuleKind,
-    pub formula: String,
-    pub message: Option<String>,
+pub struct 规则定义 {
+    pub 规则名: String,
+    pub 类别: 规则类别,
+    pub 公式: String,
+    pub 提示消息: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleKind {
+pub enum 规则类别 {
     /// 写入前强校验，返回 false 时 Reducer 报错回滚。
-    Validate,
+    校验,
     /// 更新前锁定检查，返回 false 时禁止修改或删除已有行。
-    Lock,
+    锁定,
 }
 
 /// 单张受管数据表的完整定义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableSpec {
-    pub name: String,
-    pub columns: Vec<ColumnSpec>,
-    pub rules: Vec<RuleSpec>,
+pub struct 表定义 {
+    pub 表名: String,
+    pub 列列表: Vec<列定义>,
+    pub 规则列表: Vec<规则定义>,
 }
 
-impl TableSpec {
-    pub fn pk_column(&self) -> Option<&ColumnSpec> {
-        self.columns
+impl 表定义 {
+    pub fn 主键列(&self) -> Option<&列定义> {
+        self.列列表
             .iter()
-            .find(|c| matches!(c.role, ColumnRole::Pk | ColumnRole::PkAuto))
+            .find(|列| matches!(列.角色, 列角色::主键 | 列角色::自增主键))
     }
 
-    pub fn column(&self, name: &str) -> Option<&ColumnSpec> {
-        self.columns.iter().find(|c| c.name == name)
+    pub fn 查找列(&self, 列名: &str) -> Option<&列定义> {
+        self.列列表.iter().find(|列| 列.列名 == 列名)
     }
 }
 
 /// 整份工作簿编译出的受管 Schema IR。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SheetDbSchema {
-    pub module_name: String,
-    pub tables: Vec<TableSpec>,
+pub struct 工作簿架构 {
+    pub 模块名: String,
+    pub 表列表: Vec<表定义>,
 }
 
-impl SheetDbSchema {
-    pub fn table(&self, name: &str) -> Option<&TableSpec> {
-        self.tables.iter().find(|t| t.name == name)
+impl 工作簿架构 {
+    pub fn 查找表(&self, 表名: &str) -> Option<&表定义> {
+        self.表列表.iter().find(|表| 表.表名 == 表名)
     }
 }
 
-/// 把任意表名转成合法的 snake_case 标识符（SpacetimeDB accessor）。
-pub fn to_snake_case(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
-    let mut prev_lower_or_digit = false;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() {
-                if prev_lower_or_digit && !out.ends_with('_') {
-                    out.push('_');
-                }
-                out.push(ch.to_ascii_lowercase());
-                prev_lower_or_digit = false;
-            } else {
-                out.push(ch);
-                prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+/// 把任意表名转成合法的 snake_case 标识符（SpacetimeDB accessor，支持 Unicode/中文）。
+pub fn 转蛇形命名(输入: &str) -> String {
+    let mut 结果 = String::with_capacity(输入.len() + 4);
+    let mut 前一字符为小写或数字 = false;
+    for 字符 in 输入.chars() {
+        if 字符.is_ascii_uppercase() {
+            if 前一字符为小写或数字 && !结果.ends_with('_') {
+                结果.push('_');
             }
-        } else if !out.is_empty() && !out.ends_with('_') {
-            out.push('_');
-            prev_lower_or_digit = false;
+            结果.push(字符.to_ascii_lowercase());
+            前一字符为小写或数字 = false;
+        } else if 字符.is_alphanumeric() {
+            结果.push(字符);
+            前一字符为小写或数字 = 字符.is_ascii_lowercase() || 字符.is_ascii_digit() || !字符.is_ascii();
+        } else if !结果.is_empty() && !结果.ends_with('_') {
+            结果.push('_');
+            前一字符为小写或数字 = false;
         }
     }
-    out.trim_matches('_').to_string()
+    结果.trim_matches('_').to_string()
 }
 
-/// 把任意表名转成合法的 PascalCase 结构体名。
-pub fn to_pascal_case(input: &str) -> String {
-    let snake = to_snake_case(input);
-    snake
-        .split('_')
-        .filter(|s| !s.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+/// 把任意表名转成合法的 PascalCase 结构体名（支持 Unicode/中文）。
+pub fn 转大驼峰命名(输入: &str) -> String {
+    let 蛇形 = 转蛇形命名(输入);
+    蛇形.split('_')
+        .filter(|片段| !片段.is_empty())
+        .map(|片段| {
+            let mut 字符集 = 片段.chars();
+            match 字符集.next() {
+                Some(首字符) => format!("{}{}", 首字符.to_ascii_uppercase(), 字符集.as_str()),
                 None => String::new(),
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 标识符转换支持中英文与混合命名() {
+        assert_eq!(转蛇形命名("StockMoves"), "stock_moves");
+        assert_eq!(转大驼峰命名("StockMoves"), "StockMoves");
+        assert_eq!(转蛇形命名("商品表"), "商品表");
+        assert_eq!(转大驼峰命名("商品表"), "商品表");
+        assert_eq!(转蛇形命名("出入库流水"), "出入库流水");
+        assert_eq!(转蛇形命名("商品Price"), "商品_price");
+        assert_eq!(转大驼峰命名("商品Price"), "商品Price");
+    }
 }

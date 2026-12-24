@@ -66,5 +66,5 @@
 
 SheetDB 并不试图替代一切软件，我们刻意守住以下边界：
 - **受管数据表必须结构化**：编译进 SpacetimeDB 的表强制单列单类型、强制主键、禁止合并单元格；自由排版、合并单元格、打印单据留在自由 Sheet，只读消费受管表数据。
-- **安全演进优先**：通过 `schema.lock.json` 的 Schema Diff 拦截不兼容的删列/改类型操作；纯公式与校验规则变更始终支持无损热发布。
+- **安全演进优先**：纯公式与校验规则变更始终支持无损热发布；新增列需位于表末尾并带 `#[default(...)]` 以满足自动迁移；删列、改类型等破坏性变更默认由 `schema.lock.json` 拦截，并可通过 SpacetimeDB 2.19+ 的 **Manual Migrations**（`ctx.dropped` → `ctx.db` 事务搬迁）安全完成。
 - **不强绑上游源码**：`sheetdb-algebra` / `sheetdb-ir` / `sheetdb-compiler` / `sheetdb-sync` 全部独立于 GridCraft 源码树，仅通过标准 `.xlsx` 与 Control Channel 极窄边界交互。

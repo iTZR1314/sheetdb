@@ -1,135 +1,135 @@
 //! Z-Set（自由交换群 `ℤ[K]`）与 DBSP 离散微积分增量算子。
 //!
-//! 将数据库表建模为映射 `K -> i64`（行到整数权重：插入 `+1`、删除 `-1`、修改 `-1·old + 1·new`）。
-//! 零权重条目自动消去，从而构成严格的交换群 `AbelianGroup`。
+//! 将数据库表建模为映射 `键 -> i64`（行到整数权重：插入 `+1`、删除 `-1`、修改 `-1·旧行 + 1·新行`）。
+//! 零权重条目自动消去，从而构成严格的交换群。
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::traits::{AbelianGroup, Monoid, Semigroup};
+use crate::traits::{交换群, 半群, 幺半群};
 
 /// 自由交换群 `ℤ[K]`：表示表状态或表变更集 `Δ`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ZSet<K: Ord + Clone> {
-    entries: BTreeMap<K, i64>,
+pub struct 整数权重集<键: Ord + Clone> {
+    条目: BTreeMap<键, i64>,
 }
 
-impl<K: Ord + Clone> Default for ZSet<K> {
+impl<键: Ord + Clone> Default for 整数权重集<键> {
     fn default() -> Self {
-        Self::identity()
+        Self::单位元()
     }
 }
 
-impl<K: Ord + Clone> ZSet<K> {
-    pub fn empty() -> Self {
+impl<键: Ord + Clone> 整数权重集<键> {
+    pub fn 空集() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            条目: BTreeMap::new(),
         }
     }
 
-    pub fn singleton(key: K, weight: i64) -> Self {
-        let mut z = Self::empty();
-        z.add_weight(key, weight);
-        z
+    pub fn 单元素(键名: 键, 权重: i64) -> Self {
+        let mut 集合 = Self::空集();
+        集合.增减权重(键名, 权重);
+        集合
     }
 
-    /// 构造一次「行修改」变更：`Δ = -1·old + 1·new`。
-    pub fn update(old: K, new: K) -> Self {
-        let mut z = Self::empty();
-        z.add_weight(old, -1);
-        z.add_weight(new, 1);
-        z
+    /// 构造一次「行修改」变更：`Δ = -1·旧行 + 1·新行`。
+    pub fn 行修改(旧行: 键, 新行: 键) -> Self {
+        let mut 集合 = Self::空集();
+        集合.增减权重(旧行, -1);
+        集合.增减权重(新行, 1);
+        集合
     }
 
-    pub fn add_weight(&mut self, key: K, delta: i64) {
-        if delta == 0 {
+    pub fn 增减权重(&mut self, 键名: 键, 变化量: i64) {
+        if 变化量 == 0 {
             return;
         }
-        let next = self.entries.get(&key).copied().unwrap_or(0) + delta;
-        if next == 0 {
-            self.entries.remove(&key);
+        let 新权重 = self.条目.get(&键名).copied().unwrap_or(0) + 变化量;
+        if 新权重 == 0 {
+            self.条目.remove(&键名);
         } else {
-            self.entries.insert(key, next);
+            self.条目.insert(键名, 新权重);
         }
     }
 
-    pub fn weight(&self, key: &K) -> i64 {
-        self.entries.get(key).copied().unwrap_or(0)
+    pub fn 权重(&self, 键名: &键) -> i64 {
+        self.条目.get(键名).copied().unwrap_or(0)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &i64)> {
-        self.entries.iter()
+    pub fn 迭代(&self) -> impl Iterator<Item = (&键, &i64)> {
+        self.条目.iter()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn 是否为空(&self) -> bool {
+        self.条目.is_empty()
     }
 
-    /// 线性过滤算子：`filter(A + B) = filter(A) + filter(B)`。
-    /// 因此其增量版本就是自身：`Δ(filter(S)) = filter(ΔS)`。
-    pub fn filter<F: Fn(&K) -> bool>(&self, pred: F) -> Self {
-        let mut out = Self::empty();
-        for (k, &w) in &self.entries {
-            if pred(k) {
-                out.add_weight(k.clone(), w);
+    /// 线性过滤算子：`过滤(A + B) = 过滤(A) + 过滤(B)`。
+    /// 因此其增量版本就是自身：`Δ(过滤(S)) = 过滤(ΔS)`。
+    pub fn 过滤<条件函数: Fn(&键) -> bool>(&self, 条件: 条件函数) -> Self {
+        let mut 结果 = Self::空集();
+        for (键名, &权重) in &self.条目 {
+            if 条件(键名) {
+                结果.增减权重(键名.clone(), 权重);
             }
         }
-        out
+        结果
     }
 
-    /// 线性映射/投影算子：`map(A + B) = map(A) + map(B)`。
-    pub fn map_keys<K2: Ord + Clone, F: Fn(&K) -> K2>(&self, f: F) -> ZSet<K2> {
-        let mut out = ZSet::empty();
-        for (k, &w) in &self.entries {
-            out.add_weight(f(k), w);
+    /// 线性映射/投影算子：`映射(A + B) = 映射(A) + 映射(B)`。
+    pub fn 映射键<新键: Ord + Clone, 映射函数: Fn(&键) -> 新键>(&self, 映射: 映射函数) -> 整数权重集<新键> {
+        let mut 结果 = 整数权重集::空集();
+        for (键名, &权重) in &self.条目 {
+            结果.增减权重(映射(键名), 权重);
         }
-        out
+        结果
     }
 
-    /// 群同态聚合：`eval(S + Δ) = eval(S) ⊕ eval(Δ)`。
-    /// 只要聚合目标 `G` 是 `AbelianGroup`，任意插入/删除/修改均可直接增量合并。
-    pub fn aggregate_group<G: AbelianGroup, F: Fn(&K, i64) -> G>(&self, lift: F) -> G {
-        let mut acc = G::identity();
-        for (k, &w) in &self.entries {
-            let term = lift(k, w);
-            acc = acc.combine(&term);
+    /// 群同态聚合：`求值(S + Δ) = 求值(S) ⊕ 求值(Δ)`。
+    /// 只要聚合目标 `群类型` 是 `交换群`，任意插入/删除/修改均可直接增量合并。
+    pub fn 群聚合<群类型: 交换群, 提升函数: Fn(&键, i64) -> 群类型>(&self, 提升: 提升函数) -> 群类型 {
+        let mut 累计 = 群类型::单位元();
+        for (键名, &权重) in &self.条目 {
+            let 单项 = 提升(键名, 权重);
+            累计 = 累计.合并(&单项);
         }
-        acc
+        累计
     }
 }
 
-impl<K: Ord + Clone> Semigroup for ZSet<K> {
-    fn combine(&self, other: &Self) -> Self {
-        let mut out = self.clone();
-        for (k, &w) in &other.entries {
-            out.add_weight(k.clone(), w);
+impl<键: Ord + Clone> 半群 for 整数权重集<键> {
+    fn 合并(&self, 另一项: &Self) -> Self {
+        let mut 结果 = self.clone();
+        for (键名, &权重) in &另一项.条目 {
+            结果.增减权重(键名.clone(), 权重);
         }
-        out
+        结果
     }
 }
 
-impl<K: Ord + Clone> Monoid for ZSet<K> {
-    fn identity() -> Self {
-        Self::empty()
+impl<键: Ord + Clone> 幺半群 for 整数权重集<键> {
+    fn 单位元() -> Self {
+        Self::空集()
     }
 }
 
-impl<K: Ord + Clone> AbelianGroup for ZSet<K> {
-    fn negate(&self) -> Self {
-        let mut out = Self::empty();
-        for (k, &w) in &self.entries {
-            out.add_weight(k.clone(), -w);
+impl<键: Ord + Clone> 交换群 for 整数权重集<键> {
+    fn 取逆(&self) -> Self {
+        let mut 结果 = Self::空集();
+        for (键名, &权重) in &self.条目 {
+            结果.增减权重(键名.clone(), -权重);
         }
-        out
+        结果
     }
 }
 
 /// 离散莱布尼茨法则（双线性乘积增量）：
-/// `Δ(a * b) = (Δa * b) + (a * Δb) + (Δa * Δb)`。
+/// `Δ(甲 * 乙) = (Δ甲 * 乙) + (甲 * Δ乙) + (Δ甲 * Δ乙)`。
 ///
-/// 例如 `stock_value = on_hand * cost_price`，当库存变化 `da` 与成本价变化 `db`
+/// 例如 `库存金额 = 当前库存 * 成本价`，当库存变化 `甲增量` 与成本价变化 `乙增量`
 /// 独立或同时发生时，精确给出增量变化量。
-pub fn bilinear_mul_delta(a: i64, da: i64, b: i64, db: i64) -> i64 {
-    da * b + a * db + da * db
+pub fn 双线性乘积增量(甲: i64, 甲增量: i64, 乙: i64, 乙增量: i64) -> i64 {
+    甲增量 * 乙 + 甲 * 乙增量 + 甲增量 * 乙增量
 }

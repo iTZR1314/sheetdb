@@ -128,7 +128,7 @@ flowchart LR
    - **IVM 识别**：发现 `Inventory[on_hand]` 是对 `StockMoves` 的条件求和，自动：
      1. 在 `StockMoves` 上生成 `index(accessor = stock_moves_by_sku, btree(columns = [sku]))`；
      2. 在 `StockMoves` 的 `upsert` / `approve` / `delete` Reducer 尾部注入 O(1) 增量更新代码 `apply_inventory_on_hand_delta(ctx, sku, delta)`。
-3. **Schema Diff**：对比上次发布的快照（`schema.lock.json`），拦截不兼容的删列/改类型操作并给出修复建议。
+3. **Schema Diff**：对比上次发布的快照（`schema.lock.json`），区分可自动迁移的兼容变更（纯公式/规则更新、表末尾新增带默认值列）与破坏性变更（删列、改类型、删非空表），默认拦截并在 SpacetimeDB 2.19+ 下支持生成 Manual Migration 事务迁移代码。
 4. **Emit & Publish**：输出标准的 SpacetimeDB 2.x Rust crate，调用 `spacetime build` & `spacetime publish`。
 
 ### 2. 实际生成的 SpacetimeDB 2.x 代码预览
@@ -296,6 +296,32 @@ pub fn upsert_stock_move(
 > **注意这里解决的两个真实 ERP 难题**：
 > 1. **零全表扫描**：哪怕 `StockMoves` 积攒了 100 万条出入库流水，审核一笔出库单更新 `Inventory[on_hand]` 依然是 **O(1)** 操作；
 > 2. **并发防超卖**：SpacetimeDB Reducer 串行事务执行，两个仓管在两个 GridCraft 窗口里同时出库最后 10 件货，第二个人的事务会被精准拦截并返回中文错误。
+
+### 3. Schema 演进与删列/改列规范（SpacetimeDB 2.x / 2.19+）
+
+SpacetimeDB 对 Schema 演进区分**自动迁移（Automatic Migrations）**与**手动迁移（Manual Migrations，2.19+ 引入）**，这也是 `sheetdb-ir::diff` 与 `sheetdb-compiler` 设计演进策略的直接依据：
+
+| 变更类型 | SpacetimeDB 自动迁移 (`spacetime publish`) | SpacetimeDB 手动迁移 (2.19+ `Manual Migrations`) | SheetDB 编译器处理策略 |
+| :--- | :---: | :---: | :--- |
+| 纯公式 / 校验 / 锁定规则变更 | 原生支持（无损热发布） | 无需手动迁移 | 直接放行，秒级热发布 |
+| 新增表 / 新增或删除索引 / 放宽约束 | 原生支持 | 无需手动迁移 | 直接放行 |
+| **表末尾新增列** | 支持，但**必须在表末尾且声明 `#[default(...)]`**（旧行自动回填） | 支持 | `codegen` 需为新增列生成 `#[default(...)]` 并保持位于表末尾；若插在中间则视为破坏性变更 |
+| **删除列** | **不支持**（直接拒绝发布） | **支持**（同一事务内从 `ctx.dropped` 读旧表、剔除该列后写入 `ctx.db` 新表，成功后自动清理旧表，失败整体回滚） | 默认由 `schema.lock.json` 拦截；升级至 SpacetimeDB ≥ 2.19 后，可由编译器按 `SchemaDiffReport` 自动生成 `migrate.rs` 事务迁移代码 |
+| **修改列类型 / 删除非空表 / 新增 `Unique` 约束** | **不支持** | **支持**（通过 `spacetime migrate generate` 或编译器生成自定义转换逻辑） | 默认拦截并提示迁移方案；高风险变更需显式确认或走渐进式迁移 |
+
+> [!NOTE]
+> **零停机替代方案（Incremental Migrations）**：若业务无法接受短时发布切换或需长期兼容旧版客户端，可采用 SpacetimeDB 官方推荐的渐进式迁移模式——新建不含废弃列的新表，在 Reducer 读写时优先查新表、未命中则回落旧表懒迁移。
+>
+> **开发期快速重置**：本地开发调试阶段如无需保留历史数据，可直接使用 `spacetime publish <db> --delete-data` 清空重建（严禁用于生产环境）。
+
+### 4. Unicode / 中文表名、列名与公式支持
+
+SpacetimeDB 底层 Schema（`crates/schema/src/identifier.rs`）沿用与 Rust 相同的 **Unicode UAX #31** 标识符规则（`XID_Start` / `XID_Continue` + NFC 规范化），SQL 解析层使用 `PostgreSqlDialect`，因此表名、列名、索引名与 Reducer 名均**原生支持中文**。
+
+SheetDB 编译器已全链路打通中文命名，业务人员可直接在表格里使用中文表名、列名与公式（例如 `=XLOOKUP([@商品编码], 商品表[商品编码], 商品表[单价], 0)`、`=OLD.状态 = "草稿"`），无需额外维护英文/拼音映射表：
+
+- **公式词法与结构化引用**：`sheetdb-ir` 按 UTF-8 `char` 解析 Unicode 标识符，原生支持 `[@中文列]`、`中文表[中文列]` 与 `OLD.中文列`。
+- **Struct / Accessor 命名冲突规避**：SpacetimeDB 的 `#[table(accessor = 商品表)]` 宏会在当前模块的类型命名空间中生成同名 `trait 商品表`。对于没有大小写区分的纯中文表名，`sheetdb-compiler` 会保留表名 `accessor = 商品表` 不变，同时自动为 Rust 结构体追加 `Row` 后缀（生成 `pub struct 商品表Row`），避免 `E0428` 命名冲突并通过 `wasm32-unknown-unknown` 零告警编译。
 
 ---
 
