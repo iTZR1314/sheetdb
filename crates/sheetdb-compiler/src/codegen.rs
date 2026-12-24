@@ -4,12 +4,13 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use sheetdb_algebra::代数类别;
 use sheetdb_ir::{
-    一元运算, 二元运算, 列模式, 列类型, 列角色, 增量绑定, 字面量, 已分析架构, 表定义, 表达式,
-    规则类别, 转大驼峰命名, 转蛇形命名,
+    一元运算, 二元运算, 列模式, 列类型, 列角色, 增量绑定, 字面量, 工作簿架构, 已分析架构,
+    极值方向, 表定义, 表达式, 规则类别, 转大驼峰命名, 转蛇形命名,
 };
 
-const SPACETIMEDB_版本: &str = "=2.16.1";
+const SPACETIMEDB_版本: &str = "=2.19.0";
 
 /// 生成完整的 SpacetimeDB 2.x Rust 模块目录。
 pub fn 生成SpacetimeDB模块(已分析: &已分析架构, 输出目录: &Path) -> Result<()> {
@@ -102,9 +103,20 @@ fn 生成表定义源码(已分析: &已分析架构) -> String {
                     writeln!(输出, "    #[primary_key]").unwrap();
                     writeln!(输出, "    #[auto_inc]").unwrap();
                 }
-                列角色::普通列 => {}
+                列角色::普通列 => {
+                    writeln!(输出, "    #[default({})]", 宏默认值表达式(列.类型)).unwrap();
+                }
             }
             writeln!(输出, "    pub {}: {},", 列.列名, 列.类型.rust类型名()).unwrap();
+        }
+        // 为直积群（AVERAGEIFS）自动生成 O(1) 伴随状态分量 (__ivm_sum_*, __ivm_cnt_*)
+        for 绑定 in &已分析.增量绑定列表 {
+            if 绑定.目标表名 == 表.表名 && 绑定.代数类别 == 代数类别::直积群 {
+                writeln!(输出, "    #[default(0_i64)]").unwrap();
+                writeln!(输出, "    pub __ivm_sum_{}: i64,", 绑定.目标列名).unwrap();
+                writeln!(输出, "    #[default(0_i64)]").unwrap();
+                writeln!(输出, "    pub __ivm_cnt_{}: i64,", 绑定.目标列名).unwrap();
+            }
         }
         writeln!(输出, "}}\n").unwrap();
     }
@@ -116,7 +128,7 @@ fn 生成事务源码(已分析: &已分析架构) -> String {
     let mut 输出 = String::new();
     writeln!(
         输出,
-        "//! 由 sheetdb-compiler 自动生成的事务 Reducer、公式计算与 O(1) IVM 维护。\n"
+        "//! 由 sheetdb-compiler 自动生成的事务 Reducer、公式计算、O(1) IVM 与跨表反向级联。\n"
     )
     .unwrap();
     writeln!(
@@ -127,8 +139,13 @@ fn 生成事务源码(已分析: &已分析架构) -> String {
     writeln!(输出, "use spacetimedb::{{reducer, ReducerContext, Table}};").unwrap();
     writeln!(输出, "use crate::tables::*;").unwrap();
     writeln!(输出).unwrap();
+    writeln!(输出, "enum __IvmOp<'a> {{").unwrap();
+    writeln!(输出, "    Sum(&'a str, i64),").unwrap();
+    writeln!(输出, "    Avg(&'a str, i64, i64),").unwrap();
+    writeln!(输出, "    Set(&'a str, i64),").unwrap();
+    writeln!(输出, "}}\n").unwrap();
 
-    // 1. 生成每张表的行级刷新函数（用于下游响应式列与跟随主键建档）
+    // 1. 生成每张表的行级刷新函数（按列级拓扑序重算响应式列，并向下游剪枝级联）
     for 表 in &已分析.架构.表列表 {
         生成刷新辅助函数(已分析, 表, &mut 输出);
     }
@@ -163,13 +180,13 @@ fn 生成刷新辅助函数(已分析: &已分析架构, 表: &表定义, 输出
 
     writeln!(
         输出,
-        "/// 刷新 `{}` 指定主键行的所有响应式公式列并执行表级校验。",
+        "/// 刷新 `{}` 指定主键行的所有响应式公式列，执行表级校验，并向受影响的下游表剪枝级联。",
         表.表名
     )
     .unwrap();
     writeln!(
         输出,
-        "fn refresh_{访问器名}_row(ctx: &ReducerContext, key: {主键引用类型}, ivm_deltas: &[(&str, i64)]) -> Result<(), String> {{"
+        "fn refresh_{访问器名}_row(ctx: &ReducerContext, key: {主键引用类型}, ivm_ops: &[__IvmOp<'_>]) -> Result<(), String> {{"
     )
     .unwrap();
     writeln!(
@@ -186,25 +203,66 @@ fn 生成刷新辅助函数(已分析: &已分析架构, 表: &表定义, 输出
             writeln!(输出, "        {}: {},", 列.列名, 默认值表达式(列.类型)).unwrap();
         }
     }
+    for 绑定 in &已分析.增量绑定列表 {
+        if 绑定.目标表名 == 表.表名 && 绑定.代数类别 == 代数类别::直积群 {
+            writeln!(输出, "        __ivm_sum_{}: 0_i64,", 绑定.目标列名).unwrap();
+            writeln!(输出, "        __ivm_cnt_{}: 0_i64,", 绑定.目标列名).unwrap();
+        }
+    }
     writeln!(输出, "    }});").unwrap();
 
-    // 应用传入的 IVM 增量
-    for 列 in &表.列列表 {
-        if 列.模式 == 列模式::增量聚合 {
-            writeln!(输出, "    for (col_name, d) in ivm_deltas {{").unwrap();
-            writeln!(输出, "        if *col_name == \"{}\" {{", 列.列名).unwrap();
-            writeln!(输出, "            row.{} += *d;", 列.列名).unwrap();
-            writeln!(输出, "        }}").unwrap();
-            writeln!(输出, "    }}").unwrap();
+    // 应用传入的 IVM 增量（按代数类别分发：交换群 / 直积群 / 有序幺半群）
+    for 绑定 in &已分析.增量绑定列表 {
+        if 绑定.目标表名 != 表.表名 {
+            continue;
+        }
+        let 列名 = &绑定.目标列名;
+        let 目标列类型 = 表.查找列(列名).map(|c| c.类型).unwrap_or(列类型::整数64);
+        match 绑定.代数类别 {
+            代数类别::交换群 => {
+                writeln!(输出, "    for op in ivm_ops {{").unwrap();
+                writeln!(输出, "        if let __IvmOp::Sum(\"{列名}\", d) = *op {{").unwrap();
+                writeln!(输出, "            row.{列名} += d;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+                writeln!(输出, "    }}").unwrap();
+            }
+            代数类别::直积群 => {
+                writeln!(输出, "    for op in ivm_ops {{").unwrap();
+                writeln!(输出, "        if let __IvmOp::Avg(\"{列名}\", ds, dc) = *op {{").unwrap();
+                writeln!(输出, "            row.__ivm_sum_{列名} += ds;").unwrap();
+                writeln!(输出, "            row.__ivm_cnt_{列名} += dc;").unwrap();
+                if 目标列类型 == 列类型::浮点64 {
+                    writeln!(
+                        输出,
+                        "            row.{列名} = if row.__ivm_cnt_{列名} == 0 {{ 0.0_f64 }} else {{ row.__ivm_sum_{列名} as f64 / row.__ivm_cnt_{列名} as f64 }};"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        输出,
+                        "            row.{列名} = if row.__ivm_cnt_{列名} == 0 {{ 0_i64 }} else {{ row.__ivm_sum_{列名} / row.__ivm_cnt_{列名} }};"
+                    )
+                    .unwrap();
+                }
+                writeln!(输出, "        }}").unwrap();
+                writeln!(输出, "    }}").unwrap();
+            }
+            代数类别::有序幺半群 => {
+                writeln!(输出, "    for op in ivm_ops {{").unwrap();
+                writeln!(输出, "        if let __IvmOp::Set(\"{列名}\", val) = *op {{").unwrap();
+                writeln!(输出, "            row.{列名} = val;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+                writeln!(输出, "    }}").unwrap();
+            }
         }
     }
 
-    // 重算所有响应式列
-    for 列 in &表.列列表 {
-        if 列.模式 == 列模式::响应式 {
-            if let Some(语法树) = 已分析.列语法树.get(&(表.表名.clone(), 列.列名.clone())) {
+    // 按表内列级拓扑序重算所有响应式列
+    if let Some(响应式列序) = 已分析.表内响应式列序.get(&表.表名) {
+        for 列名 in 响应式列序 {
+            if let Some(语法树) = 已分析.列语法树.get(&(表.表名.clone(), 列名.clone())) {
                 let 表达式代码 = 输出表达式代码(已分析, 表, 语法树, "row", None);
-                writeln!(输出, "    row.{} = {表达式代码};", 列.列名).unwrap();
+                writeln!(输出, "    row.{列名} = {表达式代码};").unwrap();
             }
         }
     }
@@ -229,11 +287,15 @@ fn 生成刷新辅助函数(已分析: &已分析架构, 表: &表定义, 输出
         }
     }
 
-    writeln!(输出, "    if existed.is_some() {{").unwrap();
-    writeln!(输出, "        ctx.db.{访问器名}().{}().update(row);", 主键.列名).unwrap();
+    writeln!(输出, "    let saved = if existed.is_some() {{").unwrap();
+    writeln!(输出, "        ctx.db.{访问器名}().{}().update(row)", 主键.列名).unwrap();
     writeln!(输出, "    }} else {{").unwrap();
-    writeln!(输出, "        ctx.db.{访问器名}().insert(row);").unwrap();
-    writeln!(输出, "    }}").unwrap();
+    writeln!(输出, "        ctx.db.{访问器名}().insert(row)").unwrap();
+    writeln!(输出, "    }};").unwrap();
+
+    // 仅当被下游依赖的列值真正变化时，向下游反向引用表级联刷新（值未变则剪枝终止）
+    生成反向引用级联(已分析, 表, "existed", "saved", false, 输出);
+
     writeln!(输出, "    Ok(())").unwrap();
     writeln!(输出, "}}\n").unwrap();
 }
@@ -242,46 +304,132 @@ fn 生成增量辅助函数(已分析: &已分析架构, 绑定: &增量绑定, 
     let 源结构体 = 表结构体名(&绑定.源表名);
     let 源蛇形 = 转蛇形命名(&绑定.源表名);
     let 目标蛇形 = 转蛇形命名(&绑定.目标表名);
-    let 增量函数名 = format!("ivm_delta_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
 
-    writeln!(
-        输出,
-        "/// [{:?} O(1) IVM] 计算单条 `{}` 行对 `{}[{}]` 的群增量贡献。",
-        绑定.代数类别, 绑定.源表名, 绑定.目标表名, 绑定.目标列名
-    )
-    .unwrap();
-    writeln!(输出, "fn {增量函数名}(row: &{源结构体}) -> i64 {{").unwrap();
-    writeln!(输出, "    let mut acc: i64 = 0;").unwrap();
+    match 绑定.代数类别 {
+        代数类别::交换群 => {
+            let 增量函数名 = format!("ivm_delta_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
+            writeln!(
+                输出,
+                "/// [交换群 O(1) IVM] 计算单条 `{}` 行对 `{}[{}]` 的群增量贡献。",
+                绑定.源表名, 绑定.目标表名, 绑定.目标列名
+            )
+            .unwrap();
+            writeln!(输出, "fn {增量函数名}(row: &{源结构体}) -> i64 {{").unwrap();
+            writeln!(输出, "    let mut acc: i64 = 0;").unwrap();
 
-    for 项 in &绑定.项列表 {
-        let mut 条件列表 = Vec::new();
-        for (列名, 字面) in &项.过滤条件 {
+            for 项 in &绑定.项列表 {
+                let 条件表达式 = 构造项过滤条件(项);
+                let 贡献值表达式 = match &项.求和列 {
+                    Some(列名) => format!("row.{列名}"),
+                    None => "1".to_string(),
+                };
+                if 项.符号 >= 0 {
+                    writeln!(输出, "    if {条件表达式} {{ acc += {贡献值表达式}; }}").unwrap();
+                } else {
+                    writeln!(输出, "    if {条件表达式} {{ acc -= {贡献值表达式}; }}").unwrap();
+                }
+            }
+            writeln!(输出, "    acc").unwrap();
+            writeln!(输出, "}}\n").unwrap();
+        }
+        代数类别::直积群 => {
+            let 项 = &绑定.项列表[0];
+            let 增量函数名 = format!("ivm_avg_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
+            let 条件表达式 = 构造项过滤条件(项);
+            let 求和列 = 项.求和列.as_deref().unwrap_or("0");
+            writeln!(
+                输出,
+                "/// [直积群 O(1) IVM] 计算单条 `{}` 行对 `{}[{}]` 的 `(总和, 计数)` 分量贡献。",
+                绑定.源表名, 绑定.目标表名, 绑定.目标列名
+            )
+            .unwrap();
+            writeln!(输出, "fn {增量函数名}(row: &{源结构体}) -> (i64, i64) {{").unwrap();
+            writeln!(
+                输出,
+                "    if {条件表达式} {{ (row.{求和列}, 1_i64) }} else {{ (0_i64, 0_i64) }}"
+            )
+            .unwrap();
+            writeln!(输出, "}}\n").unwrap();
+        }
+        代数类别::有序幺半群 => {
+            let 项 = &绑定.项列表[0];
+            let 取值函数名 = format!("ivm_ord_val_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
+            let 回查函数名 = format!("ivm_ord_recompute_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
+            let 条件表达式 = 构造项过滤条件(项);
+            let 值列 = 项.求和列.as_deref().unwrap_or("0");
+            let 极值方法 = match 绑定.极值方向 {
+                Some(极值方向::最大) => "max",
+                _ => "min",
+            };
+            let 源表 = 已分析.架构.查找表(&绑定.源表名).unwrap();
+            let 源键类型 = 源表.查找列(&绑定.源键列).unwrap().类型;
+            let 键引用类型 = rust引用类型(源键类型);
+            let 源键为主键 = 源表.主键列().is_some_and(|pk| pk.列名 == 绑定.源键列);
+
+            writeln!(
+                输出,
+                "/// [有序幺半群] 计算单条 `{}` 行对 `{}[{}]` 的候选极值。",
+                绑定.源表名, 绑定.目标表名, 绑定.目标列名
+            )
+            .unwrap();
+            writeln!(输出, "fn {取值函数名}(row: &{源结构体}) -> Option<i64> {{").unwrap();
+            writeln!(
+                输出,
+                "    if {条件表达式} {{ Some(row.{值列}) }} else {{ None }}"
+            )
+            .unwrap();
+            writeln!(输出, "}}\n").unwrap();
+
+            writeln!(
+                输出,
+                "/// [有序幺半群 B-Tree 局部回查] 仅扫描 `{}` 分组键 `{}` 的局部索引计算精确极值。",
+                绑定.源表名, 绑定.源键列
+            )
+            .unwrap();
+            writeln!(
+                输出,
+                "fn {回查函数名}(ctx: &ReducerContext, key: {键引用类型}) -> i64 {{"
+            )
+            .unwrap();
+            if 源键为主键 {
+                let 键自有 = rust从引用克隆(源键类型, "key");
+                writeln!(
+                    输出,
+                    "    ctx.db.{源蛇形}().{}().find({键自有}).and_then(|r| {取值函数名}(&r)).unwrap_or(0_i64)",
+                    绑定.源键列
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    输出,
+                    "    ctx.db.{源蛇形}().{源蛇形}_by_{}().filter(key).filter_map(|r| {取值函数名}(&r)).{极值方法}().unwrap_or(0_i64)",
+                    绑定.源键列
+                )
+                .unwrap();
+            }
+            writeln!(输出, "}}\n").unwrap();
+        }
+    }
+}
+
+fn 构造项过滤条件(项: &sheetdb_ir::增量项) -> String {
+    let 条件列表: Vec<String> = 项
+        .过滤条件
+        .iter()
+        .map(|(列名, 字面)| {
             let 右值 = 输出字面量比较(字面);
             let 左值 = match 字面 {
                 字面量::字符串(_) => format!("row.{列名}.as_str()"),
                 _ => format!("row.{列名}"),
             };
-            条件列表.push(format!("{左值} == {右值}"));
-        }
-        let 条件表达式 = if 条件列表.is_empty() {
-            "true".to_string()
-        } else {
-            条件列表.join(" && ")
-        };
-        let 贡献值表达式 = match &项.求和列 {
-            Some(列名) => format!("row.{列名}"),
-            None => "1".to_string(),
-        };
-        if 项.符号 >= 0 {
-            writeln!(输出, "    if {条件表达式} {{ acc += {贡献值表达式}; }}").unwrap();
-        } else {
-            writeln!(输出, "    if {条件表达式} {{ acc -= {贡献值表达式}; }}").unwrap();
-        }
+            format!("{左值} == {右值}")
+        })
+        .collect();
+    if 条件列表.is_empty() {
+        "true".to_string()
+    } else {
+        条件列表.join(" && ")
     }
-    writeln!(输出, "    acc").unwrap();
-    writeln!(输出, "}}\n").unwrap();
-
-    let _ = 已分析;
 }
 
 fn 生成写入事务(已分析: &已分析架构, 表: &表定义, 输出: &mut String) {
@@ -355,6 +503,12 @@ fn 生成写入事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
             writeln!(输出, "        {}: {},", 列.列名, 默认值表达式(列.类型)).unwrap();
         }
     }
+    for 绑定 in &已分析.增量绑定列表 {
+        if 绑定.目标表名 == 表.表名 && 绑定.代数类别 == 代数类别::直积群 {
+            writeln!(输出, "        __ivm_sum_{}: 0_i64,", 绑定.目标列名).unwrap();
+            writeln!(输出, "        __ivm_cnt_{}: 0_i64,", 绑定.目标列名).unwrap();
+        }
+    }
     writeln!(输出, "    }};").unwrap();
 
     // 3. 计算快照列（新建求值固化，更新沿用旧值）
@@ -370,12 +524,12 @@ fn 生成写入事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
         }
     }
 
-    // 4. 计算响应式行内列
-    for 列 in &表.列列表 {
-        if 列.模式 == 列模式::响应式 {
-            if let Some(语法树) = 已分析.列语法树.get(&(表.表名.clone(), 列.列名.clone())) {
+    // 4. 按表内列级拓扑序计算响应式行内列
+    if let Some(响应式列序) = 已分析.表内响应式列序.get(&表.表名) {
+        for 列名 in 响应式列序 {
+            if let Some(语法树) = 已分析.列语法树.get(&(表.表名.clone(), 列名.clone())) {
                 let 表达式代码 = 输出表达式代码(已分析, 表, 语法树, "row", None);
-                writeln!(输出, "    row.{} = {表达式代码};", 列.列名).unwrap();
+                writeln!(输出, "    row.{列名} = {表达式代码};").unwrap();
             }
         }
     }
@@ -419,63 +573,170 @@ fn 生成写入事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
         }
     }
 
-    // 8. 级联触发以本表为源表的 IVM 增量更新
+    // 8. 级联触发以本表为源表的 IVM 增量更新（支持交换群 / 直积群 / 有序幺半群）
     for 绑定 in &已分析.增量绑定列表 {
         if 绑定.源表名 != 表.表名 {
             continue;
         }
         let 源蛇形 = 转蛇形命名(&绑定.源表名);
         let 目标蛇形 = 转蛇形命名(&绑定.目标表名);
-        let 增量函数名 = format!("ivm_delta_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
         let 键列 = &绑定.源键列;
         let 键类型 = 表.查找列(键列).unwrap().类型;
+        let 旧键参 = rust传引用(键类型, &format!("prev.{键列}"));
+        let 新键参 = rust传引用(键类型, &format!("saved.{键列}"));
+        let 目标列 = &绑定.目标列名;
 
         writeln!(输出, "    {{").unwrap();
-        writeln!(输出, "        let new_d = {增量函数名}(&saved);").unwrap();
-        writeln!(输出, "        let old_d = old.as_ref().map({增量函数名}).unwrap_or(0);").unwrap();
-        writeln!(输出, "        if let Some(ref prev) = old {{").unwrap();
-        writeln!(输出, "            if prev.{键列} != saved.{键列} {{").unwrap();
-        writeln!(输出, "                if old_d != 0 {{").unwrap();
-        writeln!(
-            输出,
-            "                    refresh_{目标蛇形}_row(ctx, {}, &[(\"{}\", -old_d)])?;",
-            rust传引用(键类型, &format!("prev.{键列}")),
-            绑定.目标列名
-        )
-        .unwrap();
-        writeln!(输出, "                }}").unwrap();
-        writeln!(输出, "                if new_d != 0 {{").unwrap();
-        writeln!(
-            输出,
-            "                    refresh_{目标蛇形}_row(ctx, {}, &[(\"{}\", new_d)])?;",
-            rust传引用(键类型, &format!("saved.{键列}")),
-            绑定.目标列名
-        )
-        .unwrap();
-        writeln!(输出, "                }}").unwrap();
-        writeln!(输出, "            }} else if new_d != old_d {{").unwrap();
-        writeln!(
-            输出,
-            "                refresh_{目标蛇形}_row(ctx, {}, &[(\"{}\", new_d - old_d)])?;",
-            rust传引用(键类型, &format!("saved.{键列}")),
-            绑定.目标列名
-        )
-        .unwrap();
-        writeln!(输出, "            }}").unwrap();
-        writeln!(输出, "        }} else if new_d != 0 {{").unwrap();
-        writeln!(
-            输出,
-            "            refresh_{目标蛇形}_row(ctx, {}, &[(\"{}\", new_d)])?;",
-            rust传引用(键类型, &format!("saved.{键列}")),
-            绑定.目标列名
-        )
-        .unwrap();
-        writeln!(输出, "        }}").unwrap();
+        match 绑定.代数类别 {
+            代数类别::交换群 => {
+                let 增量函数名 = format!("ivm_delta_{源蛇形}_to_{目标蛇形}_{目标列}");
+                writeln!(输出, "        let new_d = {增量函数名}(&saved);").unwrap();
+                writeln!(输出, "        let old_d = old.as_ref().map({增量函数名}).unwrap_or(0);").unwrap();
+                writeln!(输出, "        if let Some(ref prev) = old {{").unwrap();
+                writeln!(输出, "            if prev.{键列} != saved.{键列} {{").unwrap();
+                writeln!(输出, "                if old_d != 0 {{").unwrap();
+                writeln!(输出, "                    refresh_{目标蛇形}_row(ctx, {旧键参}, &[__IvmOp::Sum(\"{目标列}\", -old_d)])?;").unwrap();
+                writeln!(输出, "                }}").unwrap();
+                writeln!(输出, "                if new_d != 0 {{").unwrap();
+                writeln!(输出, "                    refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Sum(\"{目标列}\", new_d)])?;").unwrap();
+                writeln!(输出, "                }}").unwrap();
+                writeln!(输出, "            }} else if new_d != old_d {{").unwrap();
+                writeln!(输出, "                refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Sum(\"{目标列}\", new_d - old_d)])?;").unwrap();
+                writeln!(输出, "            }}").unwrap();
+                writeln!(输出, "        }} else if new_d != 0 {{").unwrap();
+                writeln!(输出, "            refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Sum(\"{目标列}\", new_d)])?;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+            }
+            代数类别::直积群 => {
+                let 增量函数名 = format!("ivm_avg_{源蛇形}_to_{目标蛇形}_{目标列}");
+                writeln!(输出, "        let (new_s, new_c) = {增量函数名}(&saved);").unwrap();
+                writeln!(输出, "        let (old_s, old_c) = old.as_ref().map({增量函数名}).unwrap_or((0, 0));").unwrap();
+                writeln!(输出, "        if let Some(ref prev) = old {{").unwrap();
+                writeln!(输出, "            if prev.{键列} != saved.{键列} {{").unwrap();
+                writeln!(输出, "                if old_c != 0 {{").unwrap();
+                writeln!(输出, "                    refresh_{目标蛇形}_row(ctx, {旧键参}, &[__IvmOp::Avg(\"{目标列}\", -old_s, -old_c)])?;").unwrap();
+                writeln!(输出, "                }}").unwrap();
+                writeln!(输出, "                if new_c != 0 {{").unwrap();
+                writeln!(输出, "                    refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Avg(\"{目标列}\", new_s, new_c)])?;").unwrap();
+                writeln!(输出, "                }}").unwrap();
+                writeln!(输出, "            }} else if new_s != old_s || new_c != old_c {{").unwrap();
+                writeln!(输出, "                refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Avg(\"{目标列}\", new_s - old_s, new_c - old_c)])?;").unwrap();
+                writeln!(输出, "            }}").unwrap();
+                writeln!(输出, "        }} else if new_c != 0 {{").unwrap();
+                writeln!(输出, "            refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Avg(\"{目标列}\", new_s, new_c)])?;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+            }
+            代数类别::有序幺半群 => {
+                let 取值函数名 = format!("ivm_ord_val_{源蛇形}_to_{目标蛇形}_{目标列}");
+                let 回查函数名 = format!("ivm_ord_recompute_{源蛇形}_to_{目标蛇形}_{目标列}");
+                writeln!(输出, "        let new_v = {取值函数名}(&saved);").unwrap();
+                writeln!(输出, "        let old_v = old.as_ref().and_then({取值函数名});").unwrap();
+                writeln!(输出, "        if let Some(ref prev) = old {{").unwrap();
+                writeln!(输出, "            if prev.{键列} != saved.{键列} {{").unwrap();
+                writeln!(输出, "                if old_v.is_some() {{").unwrap();
+                writeln!(输出, "                    let val = {回查函数名}(ctx, {旧键参});").unwrap();
+                writeln!(输出, "                    refresh_{目标蛇形}_row(ctx, {旧键参}, &[__IvmOp::Set(\"{目标列}\", val)])?;").unwrap();
+                writeln!(输出, "                }}").unwrap();
+                writeln!(输出, "                if new_v.is_some() {{").unwrap();
+                writeln!(输出, "                    let val = {回查函数名}(ctx, {新键参});").unwrap();
+                writeln!(输出, "                    refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Set(\"{目标列}\", val)])?;").unwrap();
+                writeln!(输出, "                }}").unwrap();
+                writeln!(输出, "            }} else if new_v != old_v {{").unwrap();
+                writeln!(输出, "                let val = {回查函数名}(ctx, {新键参});").unwrap();
+                writeln!(输出, "                refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Set(\"{目标列}\", val)])?;").unwrap();
+                writeln!(输出, "            }}").unwrap();
+                writeln!(输出, "        }} else if new_v.is_some() {{").unwrap();
+                writeln!(输出, "            let val = {回查函数名}(ctx, {新键参});").unwrap();
+                writeln!(输出, "            refresh_{目标蛇形}_row(ctx, {新键参}, &[__IvmOp::Set(\"{目标列}\", val)])?;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+            }
+        }
         writeln!(输出, "    }}").unwrap();
     }
 
+    // 9. 级联触发通过 XLOOKUP 响应式引用本表的下游表（值变化时才触发，按 B-Tree 索引刷新）
+    生成反向引用级联(已分析, 表, "old", "saved", true, 输出);
+
     writeln!(输出, "    Ok(())").unwrap();
     writeln!(输出, "}}\n").unwrap();
+}
+
+/// 生成跨表 `XLOOKUP` 反向引用级联代码：仅当被下游依赖的列值变化时才触发刷新。
+fn 生成反向引用级联(
+    已分析: &已分析架构,
+    源表: &表定义,
+    旧行变量: &str,
+    新行变量: &str,
+    跳过已跟随主键表: bool,
+    输出: &mut String,
+) {
+    for 绑定 in &已分析.反向引用列表 {
+        if 绑定.源表名 != 源表.表名 {
+            continue;
+        }
+        let Some(目标表) = 已分析.架构.查找表(&绑定.目标表名) else { continue };
+        let Some(目标主键) = 目标表.主键列() else { continue };
+
+        if 跳过已跟随主键表 && 绑定.目标外键为主键 {
+            if let 列模式::跟随主键 { 源表名, .. } = &目标主键.模式 {
+                if 源表名 == &源表.表名 {
+                    continue;
+                }
+            }
+        }
+
+        let Some(源匹配列定义) = 源表.查找列(&绑定.源匹配列) else { continue };
+        let 目标访问器 = 转蛇形命名(&绑定.目标表名);
+        let 差异条件 = 绑定
+            .源依赖列列表
+            .iter()
+            .map(|列名| format!("prev.{列名} != {新行变量}.{列名}"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+
+        writeln!(输出, "    {{").unwrap();
+        writeln!(
+            输出,
+            "        let __changed = match {旧行变量} {{ Some(ref prev) => {差异条件}, None => true }};"
+        )
+        .unwrap();
+        writeln!(输出, "        if __changed {{").unwrap();
+        if 绑定.目标外键为主键 {
+            let 键自有 = if 源匹配列定义.类型 == 列类型::字符串 {
+                format!("{新行变量}.{}.clone()", 绑定.源匹配列)
+            } else {
+                format!("{新行变量}.{}", 绑定.源匹配列)
+            };
+            let 键引用 = rust传引用(源匹配列定义.类型, &format!("{新行变量}.{}", 绑定.源匹配列));
+            writeln!(
+                输出,
+                "            if ctx.db.{目标访问器}().{}().find({键自有}).is_some() {{",
+                目标主键.列名
+            )
+            .unwrap();
+            writeln!(输出, "                refresh_{目标访问器}_row(ctx, {键引用}, &[])?;").unwrap();
+            writeln!(输出, "            }}").unwrap();
+        } else {
+            let 过滤参数 = rust传引用(源匹配列定义.类型, &format!("{新行变量}.{}", 绑定.源匹配列));
+            let 主键克隆 = if 目标主键.类型 == 列类型::字符串 {
+                format!("r.{}.clone()", 目标主键.列名)
+            } else {
+                format!("r.{}", 目标主键.列名)
+            };
+            let 主键传参 = rust传引用(目标主键.类型, "pk");
+            writeln!(
+                输出,
+                "            let __affected_pks: Vec<_> = ctx.db.{目标访问器}().{目标访问器}_by_{}().filter({过滤参数}).map(|r| {主键克隆}).collect();",
+                绑定.目标外键列
+            )
+            .unwrap();
+            writeln!(输出, "            for pk in __affected_pks {{").unwrap();
+            writeln!(输出, "                refresh_{目标访问器}_row(ctx, {主键传参}, &[])?;").unwrap();
+            writeln!(输出, "            }}").unwrap();
+        }
+        writeln!(输出, "        }}").unwrap();
+        writeln!(输出, "    }}").unwrap();
+    }
 }
 
 fn 生成删除事务(已分析: &已分析架构, 表: &表定义, 输出: &mut String) {
@@ -526,18 +787,36 @@ fn 生成删除事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
         }
         let 源蛇形 = 转蛇形命名(&绑定.源表名);
         let 目标蛇形 = 转蛇形命名(&绑定.目标表名);
-        let 增量函数名 = format!("ivm_delta_{源蛇形}_to_{目标蛇形}_{}", 绑定.目标列名);
         let 键列 = &绑定.源键列;
         let 键类型 = 表.查找列(键列).unwrap().类型;
-        writeln!(输出, "    let old_d = {增量函数名}(&prev);").unwrap();
-        writeln!(输出, "    if old_d != 0 {{").unwrap();
-        writeln!(
-            输出,
-            "        refresh_{目标蛇形}_row(ctx, {}, &[(\"{}\", -old_d)])?;",
-            rust传引用(键类型, &format!("prev.{键列}")),
-            绑定.目标列名
-        )
-        .unwrap();
+        let 旧键参 = rust传引用(键类型, &format!("prev.{键列}"));
+        let 目标列 = &绑定.目标列名;
+
+        writeln!(输出, "    {{").unwrap();
+        match 绑定.代数类别 {
+            代数类别::交换群 => {
+                let 增量函数名 = format!("ivm_delta_{源蛇形}_to_{目标蛇形}_{目标列}");
+                writeln!(输出, "        let old_d = {增量函数名}(&prev);").unwrap();
+                writeln!(输出, "        if old_d != 0 {{").unwrap();
+                writeln!(输出, "            refresh_{目标蛇形}_row(ctx, {旧键参}, &[__IvmOp::Sum(\"{目标列}\", -old_d)])?;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+            }
+            代数类别::直积群 => {
+                let 增量函数名 = format!("ivm_avg_{源蛇形}_to_{目标蛇形}_{目标列}");
+                writeln!(输出, "        let (old_s, old_c) = {增量函数名}(&prev);").unwrap();
+                writeln!(输出, "        if old_c != 0 {{").unwrap();
+                writeln!(输出, "            refresh_{目标蛇形}_row(ctx, {旧键参}, &[__IvmOp::Avg(\"{目标列}\", -old_s, -old_c)])?;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+            }
+            代数类别::有序幺半群 => {
+                let 取值函数名 = format!("ivm_ord_val_{源蛇形}_to_{目标蛇形}_{目标列}");
+                let 回查函数名 = format!("ivm_ord_recompute_{源蛇形}_to_{目标蛇形}_{目标列}");
+                writeln!(输出, "        if {取值函数名}(&prev).is_some() {{").unwrap();
+                writeln!(输出, "            let val = {回查函数名}(ctx, {旧键参});").unwrap();
+                writeln!(输出, "            refresh_{目标蛇形}_row(ctx, {旧键参}, &[__IvmOp::Set(\"{目标列}\", val)])?;").unwrap();
+                writeln!(输出, "        }}").unwrap();
+            }
+        }
         writeln!(输出, "    }}").unwrap();
     }
 
@@ -607,6 +886,18 @@ fn 输出表达式代码(
                 let 假分支 = 输出表达式代码(已分析, 当前表, &参数列表[2], 行变量名, 旧行变量名);
                 format!("(if {条件} {{ {真分支} }} else {{ {假分支} }})")
             }
+            "IFS" => {
+                let 分支代码 = 参数列表
+                    .chunks_exact(2)
+                    .map(|条件值对| {
+                        let 条件 = 输出表达式代码(已分析, 当前表, &条件值对[0], 行变量名, 旧行变量名);
+                        let 返回值 = 输出表达式代码(已分析, 当前表, &条件值对[1], 行变量名, 旧行变量名);
+                        format!("if {条件} {{ {返回值} }}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" else ");
+                format!("({分支代码} else {{ Default::default() }})")
+            }
             "AND" => {
                 let 各项: Vec<_> = 参数列表
                     .iter()
@@ -625,19 +916,37 @@ fn 输出表达式代码(
                 let 参数 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
                 format!("(!({参数}))")
             }
+            "ISBLANK" => {
+                let 参数 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
+                format!("(({参数}).is_empty())")
+            }
             "ABS" => {
                 let 参数 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
                 format!("(({参数}).abs())")
             }
-            "MIN" if 参数列表.len() == 2 => {
-                let 甲 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
-                let 乙 = 输出表达式代码(已分析, 当前表, &参数列表[1], 行变量名, 旧行变量名);
-                format!("std::cmp::min({甲}, {乙})")
+            "ROUND" => {
+                let 数值 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
+                if 参数列表.len() == 2 {
+                    let 位数 = 输出表达式代码(已分析, 当前表, &参数列表[1], 行变量名, 旧行变量名);
+                    format!(
+                        "({{ let __scale = 10_f64.powi(({位数}) as i32); ((({数值}) as f64) * __scale).round() / __scale }})"
+                    )
+                } else {
+                    format!("((({数值}) as f64).round() as i64)")
+                }
             }
-            "MAX" if 参数列表.len() == 2 => {
-                let 甲 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
-                let 乙 = 输出表达式代码(已分析, 当前表, &参数列表[1], 行变量名, 旧行变量名);
-                format!("std::cmp::max({甲}, {乙})")
+            "MIN" | "MAX" => {
+                let 含浮点 = 参数列表.iter().any(|参数| 表达式可能为浮点(当前表, 参数));
+                let 初始值 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
+                参数列表[1..].iter().fold(初始值, |累计, 参数| {
+                    let 右值 = 输出表达式代码(已分析, 当前表, 参数, 行变量名, 旧行变量名);
+                    match (含浮点, 函数名.as_str()) {
+                        (true, "MIN") => format!("(({累计}) as f64).min(({右值}) as f64)"),
+                        (true, _) => format!("(({累计}) as f64).max(({右值}) as f64)"),
+                        (false, "MIN") => format!("std::cmp::min({累计}, {右值})"),
+                        (false, _) => format!("std::cmp::max({累计}, {右值})"),
+                    }
+                })
             }
             "XLOOKUP" => {
                 let 键表达式 = 输出表达式代码(已分析, 当前表, &参数列表[0], 行变量名, 旧行变量名);
@@ -675,6 +984,16 @@ fn 输出表达式代码(
     }
 }
 
+fn 表达式可能为浮点(当前表: &表定义, 节点: &表达式) -> bool {
+    match 节点 {
+        表达式::字面量(字面量::浮点(_)) => true,
+        表达式::当前行列(列名) => 当前表.查找列(列名).is_some_and(|列| 列.类型 == 列类型::浮点64),
+        表达式::一元 { 内部, .. } => 表达式可能为浮点(当前表, 内部),
+        表达式::二元 { 左, 右, .. } => 表达式可能为浮点(当前表, 左) || 表达式可能为浮点(当前表, 右),
+        _ => false,
+    }
+}
+
 fn 输出字面量比较(字面: &字面量) -> String {
     match 字面 {
         字面量::整数(值) => format!("{值}_i64"),
@@ -691,6 +1010,14 @@ fn 默认值表达式(类型: 列类型) -> &'static str {
         列类型::无符号64 => "0_u64",
         列类型::浮点64 => "0.0_f64",
         列类型::布尔 => "false",
+    }
+}
+
+/// SpacetimeDB 2.19+ `#[default(...)]` 宏对 `String` 列要求 `&str` 字面量（如 `""`）。
+fn 宏默认值表达式(类型: 列类型) -> &'static str {
+    match 类型 {
+        列类型::字符串 => "\"\"",
+        其他 => 默认值表达式(其他),
     }
 }
 
@@ -728,6 +1055,91 @@ fn 表结构体名(表名: &str) -> String {
     } else {
         大驼峰名
     }
+}
+
+/// 当新旧架构存在需要手动迁移的表变更（删列、中间插列或兼容数值类型转换）时，
+/// 生成 SpacetimeDB 2.19+ `migrate.rs` 的事务搬迁函数源码（`ctx.dropped` → `ctx.db`）。
+pub fn 生成删列迁移函数源码(旧架构: &工作簿架构, 新已分析: &已分析架构) -> Option<String> {
+    let 需迁移表列表: Vec<(&表定义, &表定义)> = 新已分析
+        .架构
+        .表列表
+        .iter()
+        .filter_map(|新表| {
+            let 旧表 = 旧架构.查找表(&新表.表名)?;
+            let 有删列 = 旧表.列列表.iter().any(|旧列| 新表.查找列(&旧列.列名).is_none());
+            let 有类型变更 = 旧表
+                .列列表
+                .iter()
+                .any(|旧列| 新表.查找列(&旧列.列名).is_some_and(|新列| 新列.类型 != 旧列.类型));
+            let 末旧列位置 = 新表
+                .列列表
+                .iter()
+                .enumerate()
+                .filter(|(_, 列)| 旧表.查找列(&列.列名).is_some())
+                .map(|(位置, _)| 位置)
+                .max();
+            let 有中间插列 = 新表
+                .列列表
+                .iter()
+                .enumerate()
+                .filter(|(_, 新列)| 旧表.查找列(&新列.列名).is_none())
+                .any(|(位置, _)| 末旧列位置.is_some_and(|末位| 位置 < 末位));
+            (有删列 || 有类型变更 || 有中间插列).then_some((旧表, 新表))
+        })
+        .collect();
+
+    if 需迁移表列表.is_empty() {
+        return None;
+    }
+
+    let mut 输出 = String::new();
+    writeln!(
+        输出,
+        "//! 由 sheetdb-compiler 自动生成的 SpacetimeDB 2.19+ 事务迁移函数（删列/改类型无损搬迁）。\n"
+    )
+    .unwrap();
+    writeln!(
+        输出,
+        "#![allow(dead_code, unused_variables, non_camel_case_types, non_snake_case)]\n"
+    )
+    .unwrap();
+    writeln!(输出, "use super::Dropped;").unwrap();
+    writeln!(输出, "use crate::tables::*;").unwrap();
+    writeln!(输出, "use spacetimedb::{{MigrationContext, Table}};\n").unwrap();
+    writeln!(
+        输出,
+        "pub(super) fn migrate(ctx: &MigrationContext<Dropped>) -> Result<(), String> {{"
+    )
+    .unwrap();
+
+    for (旧表, 新表) in 需迁移表列表 {
+        let 访问器 = 转蛇形命名(&新表.表名);
+        let 新结构体 = 表结构体名(&新表.表名);
+        writeln!(输出, "    for old in ctx.dropped.{访问器}().iter() {{").unwrap();
+        writeln!(输出, "        ctx.db.{访问器}().insert({新结构体} {{").unwrap();
+        for 新列 in &新表.列列表 {
+            let 赋值表达式 = match 旧表.查找列(&新列.列名) {
+                Some(旧列) if 旧列.类型 == 新列.类型 => format!("old.{}", 新列.列名),
+                Some(旧列) if 旧列.类型.是否数值() && 新列.类型.是否数值() => {
+                    format!("old.{} as {}", 新列.列名, 新列.类型.rust类型名())
+                }
+                _ => 默认值表达式(新列.类型).to_string(),
+            };
+            writeln!(输出, "            {}: {赋值表达式},", 新列.列名).unwrap();
+        }
+        for 绑定 in &新已分析.增量绑定列表 {
+            if 绑定.目标表名 == 新表.表名 && 绑定.代数类别 == 代数类别::直积群 {
+                writeln!(输出, "            __ivm_sum_{}: 0_i64,", 绑定.目标列名).unwrap();
+                writeln!(输出, "            __ivm_cnt_{}: 0_i64,", 绑定.目标列名).unwrap();
+            }
+        }
+        writeln!(输出, "        }});").unwrap();
+        writeln!(输出, "    }}").unwrap();
+    }
+
+    writeln!(输出, "    Ok(())").unwrap();
+    writeln!(输出, "}}").unwrap();
+    Some(输出)
 }
 
 fn 转义Rust字符串(文本: &str) -> String {

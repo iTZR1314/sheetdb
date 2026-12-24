@@ -5,7 +5,7 @@ pub mod diff;
 pub mod formula;
 pub mod schema;
 
-pub use analyze::{分析架构, 分析错误, 增量绑定, 增量项, 已分析架构};
+pub use analyze::{分析架构, 分析错误, 反向引用绑定, 增量绑定, 增量项, 已分析架构, 极值方向};
 pub use diff::{对比架构, 架构变更, 架构差异报告};
 pub use formula::{一元运算, 二元运算, 公式错误, 字面量, 解析公式, 表达式};
 pub use schema::{

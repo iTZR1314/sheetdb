@@ -14,3 +14,4 @@ clap.workspace = true
 serde_json.workspace = true
 sheetdb-compiler.workspace = true
 sheetdb-ir.workspace = true
+sheetdb-sync.workspace = true

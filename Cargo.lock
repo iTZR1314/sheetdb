@@ -541,6 +541,7 @@ dependencies = [
  "serde_json",
  "sheetdb-compiler",
  "sheetdb-ir",
+ "sheetdb-sync",
 ]
 
 [[package]]
@@ -552,6 +553,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "sheetdb-algebra",
  "sheetdb-ir",
  "thiserror",
 ]
@@ -569,7 +571,10 @@ dependencies = [
 name = "sheetdb-sync"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "serde",
+ "serde_json",
+ "sheetdb-ir",
 ]
 
 [[package]]

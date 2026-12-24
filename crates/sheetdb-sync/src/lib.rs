@@ -1,17 +1,25 @@
-//! GridCraft ⇄ SpacetimeDB 双向同步状态机骨架（Milestone 2 核心底座）。
+//! GridCraft ⇄ SpacetimeDB 实时双向同步引擎（Milestone 2 核心底座）。
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
+
+pub mod bridge;
+pub mod gridcraft;
+pub mod spacetimedb;
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+
+pub use bridge::{从表头演进单表, 同步事件, 同步桥, 构造写入参数};
+pub use gridcraft::{GridCraft客户端, 列索引转字母, 解析控制令牌};
+pub use spacetimedb::{Spacetime客户端, json值转单元格文本, 百分号编码, 表快照};
 
 /// 单元格变更来源，用于严格防止 Echo Loop（回环死循环）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum 变更来源 {
     /// 来自本地用户在 GridCraft 里的编辑，需要进入脏队列等待提交。
     本地,
-    /// 来自 SpacetimeDB WebSocket 推送，直接写入网格且跳过脏队列与撤销栈。
+    /// 来自 SpacetimeDB WebSocket/HTTP 推送，直接写入网格且跳过脏队列与撤销栈。
     远端,
 }
 

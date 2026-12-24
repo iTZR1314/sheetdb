@@ -22,10 +22,7 @@ pub fn 写出进销存示例工作簿(路径: &Path) -> Result<()> {
     // 1. Products
     {
         let 工作表 = 工作簿.add_worksheet().set_name("Products")?;
-        let 表头 = ["sku", "name", "unit_price", "cost_price", "safety_stock"];
-        for (列号, 标题) in 表头.iter().enumerate() {
-            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
-        }
+        写入表头(工作表, &["sku", "name", "unit_price", "cost_price", "safety_stock"], &表头样式)?;
         工作表.write_string(1, 0, "SKU-001")?;
         工作表.write_string(1, 1, "304不锈钢螺栓")?;
         工作表.write_number(1, 2, 1500.0)?;
@@ -42,18 +39,11 @@ pub fn 写出进销存示例工作簿(路径: &Path) -> Result<()> {
     // 2. StockMoves
     {
         let 工作表 = 工作簿.add_worksheet().set_name("StockMoves")?;
-        let 表头 = [
-            "move_id",
-            "direction",
-            "sku",
-            "qty",
-            "unit_price",
-            "amount",
-            "status",
-        ];
-        for (列号, 标题) in 表头.iter().enumerate() {
-            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
-        }
+        写入表头(
+            工作表,
+            &["move_id", "direction", "sku", "qty", "unit_price", "amount", "status"],
+            &表头样式,
+        )?;
         工作表.write_number(1, 0, 1.0)?;
         工作表.write_string(1, 1, "IN")?;
         工作表.write_string(1, 2, "SKU-001")?;
@@ -66,10 +56,7 @@ pub fn 写出进销存示例工作簿(路径: &Path) -> Result<()> {
     // 3. Inventory
     {
         let 工作表 = 工作簿.add_worksheet().set_name("Inventory")?;
-        let 表头 = ["sku", "product_name", "on_hand", "stock_value", "alert"];
-        for (列号, 标题) in 表头.iter().enumerate() {
-            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
-        }
+        写入表头(工作表, &["sku", "product_name", "on_hand", "stock_value", "alert"], &表头样式)?;
         工作表.write_string(1, 0, "SKU-001")?;
         工作表.write_string(1, 1, "304不锈钢螺栓")?;
         工作表.write_number(1, 2, 200.0)?;
@@ -80,18 +67,11 @@ pub fn 写出进销存示例工作簿(路径: &Path) -> Result<()> {
     // 4. _SheetDB（系统元数据与公式规则表）
     {
         let 工作表 = 工作簿.add_worksheet().set_name("_SheetDB")?;
-        let 表头 = [
-            "table_name",
-            "column",
-            "col_type",
-            "role",
-            "mode",
-            "formula_or_rule",
-            "note",
-        ];
-        for (列号, 标题) in 表头.iter().enumerate() {
-            工作表.write_string_with_format(0, 列号 as u16, *标题, &表头样式)?;
-        }
+        写入表头(
+            工作表,
+            &["table_name", "column", "col_type", "role", "mode", "formula_or_rule", "note"],
+            &表头样式,
+        )?;
 
         let 元数据行: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
             ("Products", "sku", "string", "pk", "input", "", "商品编码主键"),
@@ -220,5 +200,20 @@ pub fn 写出进销存示例工作簿(路径: &Path) -> Result<()> {
     工作簿
         .save(路径)
         .with_context(|| format!("无法保存示例工作簿 {}", 路径.display()))?;
+    Ok(())
+}
+
+fn 写入表头(
+    工作表: &mut rust_xlsxwriter::Worksheet,
+    表头: &[&str],
+    样式: &Format,
+) -> Result<()> {
+    表头.iter()
+        .enumerate()
+        .try_for_each(|(列号, 标题)| {
+            工作表
+                .write_string_with_format(0, 列号 as u16, *标题, 样式)
+                .map(|_| ())
+        })?;
     Ok(())
 }

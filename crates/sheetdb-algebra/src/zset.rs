@@ -21,6 +21,15 @@ impl<键: Ord + Clone> Default for 整数权重集<键> {
     }
 }
 
+impl<键: Ord + Clone> FromIterator<(键, i64)> for 整数权重集<键> {
+    fn from_iter<迭代器: IntoIterator<Item = (键, i64)>>(源: 迭代器) -> Self {
+        源.into_iter().fold(Self::空集(), |mut 集合, (键名, 权重)| {
+            集合.增减权重(键名, 权重);
+            集合
+        })
+    }
+}
+
 impl<键: Ord + Clone> 整数权重集<键> {
     pub fn 空集() -> Self {
         Self {
@@ -29,17 +38,12 @@ impl<键: Ord + Clone> 整数权重集<键> {
     }
 
     pub fn 单元素(键名: 键, 权重: i64) -> Self {
-        let mut 集合 = Self::空集();
-        集合.增减权重(键名, 权重);
-        集合
+        [(键名, 权重)].into_iter().collect()
     }
 
     /// 构造一次「行修改」变更：`Δ = -1·旧行 + 1·新行`。
     pub fn 行修改(旧行: 键, 新行: 键) -> Self {
-        let mut 集合 = Self::空集();
-        集合.增减权重(旧行, -1);
-        集合.增减权重(新行, 1);
-        集合
+        [(旧行, -1), (新行, 1)].into_iter().collect()
     }
 
     pub fn 增减权重(&mut self, 键名: 键, 变化量: i64) {
@@ -69,43 +73,38 @@ impl<键: Ord + Clone> 整数权重集<键> {
     /// 线性过滤算子：`过滤(A + B) = 过滤(A) + 过滤(B)`。
     /// 因此其增量版本就是自身：`Δ(过滤(S)) = 过滤(ΔS)`。
     pub fn 过滤<条件函数: Fn(&键) -> bool>(&self, 条件: 条件函数) -> Self {
-        let mut 结果 = Self::空集();
-        for (键名, &权重) in &self.条目 {
-            if 条件(键名) {
-                结果.增减权重(键名.clone(), 权重);
-            }
-        }
-        结果
+        self.条目
+            .iter()
+            .filter(|(键名, _)| 条件(键名))
+            .map(|(键名, &权重)| (键名.clone(), 权重))
+            .collect()
     }
 
     /// 线性映射/投影算子：`映射(A + B) = 映射(A) + 映射(B)`。
     pub fn 映射键<新键: Ord + Clone, 映射函数: Fn(&键) -> 新键>(&self, 映射: 映射函数) -> 整数权重集<新键> {
-        let mut 结果 = 整数权重集::空集();
-        for (键名, &权重) in &self.条目 {
-            结果.增减权重(映射(键名), 权重);
-        }
-        结果
+        self.条目
+            .iter()
+            .map(|(键名, &权重)| (映射(键名), 权重))
+            .collect()
     }
 
     /// 群同态聚合：`求值(S + Δ) = 求值(S) ⊕ 求值(Δ)`。
     /// 只要聚合目标 `群类型` 是 `交换群`，任意插入/删除/修改均可直接增量合并。
     pub fn 群聚合<群类型: 交换群, 提升函数: Fn(&键, i64) -> 群类型>(&self, 提升: 提升函数) -> 群类型 {
-        let mut 累计 = 群类型::单位元();
-        for (键名, &权重) in &self.条目 {
-            let 单项 = 提升(键名, 权重);
-            累计 = 累计.合并(&单项);
-        }
-        累计
+        self.条目
+            .iter()
+            .map(|(键名, &权重)| 提升(键名, 权重))
+            .fold(群类型::单位元(), |累计, 单项| 累计.合并(&单项))
     }
 }
 
 impl<键: Ord + Clone> 半群 for 整数权重集<键> {
     fn 合并(&self, 另一项: &Self) -> Self {
-        let mut 结果 = self.clone();
-        for (键名, &权重) in &另一项.条目 {
-            结果.增减权重(键名.clone(), 权重);
-        }
-        结果
+        self.条目
+            .iter()
+            .chain(另一项.条目.iter())
+            .map(|(键名, &权重)| (键名.clone(), 权重))
+            .collect()
     }
 }
 
@@ -117,11 +116,10 @@ impl<键: Ord + Clone> 幺半群 for 整数权重集<键> {
 
 impl<键: Ord + Clone> 交换群 for 整数权重集<键> {
     fn 取逆(&self) -> Self {
-        let mut 结果 = Self::空集();
-        for (键名, &权重) in &self.条目 {
-            结果.增减权重(键名.clone(), -权重);
-        }
-        结果
+        self.条目
+            .iter()
+            .map(|(键名, &权重)| (键名.clone(), -权重))
+            .collect()
     }
 }
 

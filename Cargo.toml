@@ -25,3 +25,4 @@ thiserror = "2.0"
 sheetdb-algebra = { path = "crates/sheetdb-algebra" }
 sheetdb-ir = { path = "crates/sheetdb-ir" }
 sheetdb-compiler = { path = "crates/sheetdb-compiler" }
+sheetdb-sync = { path = "crates/sheetdb-sync" }

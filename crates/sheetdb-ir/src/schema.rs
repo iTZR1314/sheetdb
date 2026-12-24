@@ -96,7 +96,9 @@ impl 列模式 {
             "input" | "输入" => Some(Self::输入),
             "snapshot" | "快照" => Some(Self::快照),
             "reactive" | "响应式" => Some(Self::响应式),
-            "ivm_sum" | "ivm" | "增量聚合" => Some(Self::增量聚合),
+            "ivm_sum" | "ivm_avg" | "ivm_min" | "ivm_max" | "ivm" | "增量聚合" => {
+                Some(Self::增量聚合)
+            }
             _ => None,
         }
     }

@@ -22,38 +22,37 @@ pub fn 从工作簿读取架构(路径: &Path, 模块名: Option<String>) -> Res
 
     // 读取所有业务表第 2 行（索引 1）的公式作为默认列公式回退来源
     let 工作表名列表: Vec<String> = 工作簿.sheet_names().to_vec();
-    let mut 第二行公式映射: HashMap<(String, String), String> = HashMap::new();
-    for 表名 in &工作表名列表 {
-        if 表名 == 元数据工作表名 {
-            continue;
-        }
-        let Ok(数值区域) = 工作簿.worksheet_range(表名) else {
-            continue;
-        };
-        let Ok(公式区域) = 工作簿.worksheet_formula(表名) else {
-            continue;
-        };
-        let Some(表头行) = 数值区域.rows().next() else {
-            continue;
-        };
-        for (列索引, 单元格) in 表头行.iter().enumerate() {
-            let 列名 = 单元格转文本(单元格).trim().to_string();
-            if 列名.is_empty() {
-                continue;
-            }
-            if let Some(公式) = 公式区域.get_value((1, 列索引 as u32)) {
-                let 公式 = 公式.trim();
-                if !公式.is_empty() {
+    let 第二行公式映射: HashMap<(String, String), String> = 工作表名列表
+        .iter()
+        .filter(|表名| 表名.as_str() != 元数据工作表名)
+        .flat_map(|表名| {
+            let (Ok(数值区域), Ok(公式区域)) =
+                (工作簿.worksheet_range(表名), 工作簿.worksheet_formula(表名))
+            else {
+                return Vec::new();
+            };
+            let Some(表头行) = 数值区域.rows().next() else {
+                return Vec::new();
+            };
+            表头行
+                .iter()
+                .enumerate()
+                .filter_map(|(列索引, 单元格)| {
+                    let 列名 = 单元格转文本(单元格).trim().to_string();
+                    let 公式 = 公式区域.get_value((1, 列索引 as u32))?.trim();
+                    if 列名.is_empty() || 公式.is_empty() {
+                        return None;
+                    }
                     let 规范公式 = if 公式.starts_with('=') {
                         公式.to_string()
                     } else {
                         format!("={公式}")
                     };
-                    第二行公式映射.insert((表名.clone(), 列名), 规范公式);
-                }
-            }
-        }
-    }
+                    Some(((表名.clone(), 列名), 规范公式))
+                })
+                .collect()
+        })
+        .collect();
 
     let mut 表顺序: Vec<String> = Vec::new();
     let mut 表映射: HashMap<String, 表定义> = HashMap::new();

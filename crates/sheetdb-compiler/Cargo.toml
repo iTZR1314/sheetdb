@@ -10,5 +10,6 @@ calamine.workspace = true
 rust_xlsxwriter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sheetdb-algebra.workspace = true
 sheetdb-ir.workspace = true
 thiserror.workspace = true
