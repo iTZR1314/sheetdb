@@ -67,6 +67,15 @@ fn 生成表定义源码(已分析: &已分析架构) -> String {
     writeln!(输出, "//! 由 sheetdb-compiler 自动生成的表定义与推导索引。\n").unwrap();
     writeln!(输出, "#![allow(non_camel_case_types, non_snake_case)]\n").unwrap();
     writeln!(输出, "use spacetimedb::table;\n").unwrap();
+    writeln!(输出, "/// SheetDB 内置自描述元数据表（供桌面端/同步桥零配置拉取完整工作簿架构）。").unwrap();
+    writeln!(输出, "#[table(accessor = _sheetdb_meta, public)]").unwrap();
+    writeln!(输出, "#[derive(Debug, Clone)]").unwrap();
+    writeln!(输出, "pub struct _SheetDbMetaRow {{").unwrap();
+    writeln!(输出, "    #[primary_key]").unwrap();
+    writeln!(输出, "    pub key: String,").unwrap();
+    writeln!(输出, "    #[default(\"\")]").unwrap();
+    writeln!(输出, "    pub value: String,").unwrap();
+    writeln!(输出, "}}\n").unwrap();
 
     for 表 in &已分析.架构.表列表 {
         let 访问器名 = 转蛇形命名(&表.表名);
@@ -143,6 +152,25 @@ fn 生成事务源码(已分析: &已分析架构) -> String {
     writeln!(输出, "    Sum(&'a str, i64),").unwrap();
     writeln!(输出, "    Avg(&'a str, i64, i64),").unwrap();
     writeln!(输出, "    Set(&'a str, i64),").unwrap();
+    writeln!(输出, "}}\n").unwrap();
+
+    // 0. 生成内置自描述元数据表初始化与热刷新事务
+    let 架构Json = serde_json::to_string(&已分析.架构).unwrap_or_else(|_| "{}".to_string());
+    let 转义Json = 转义Rust字符串(&架构Json);
+    writeln!(输出, "const __SHEETDB_SCHEMA_JSON: &str = \"{转义Json}\";\n").unwrap();
+    writeln!(输出, "#[reducer(init)]").unwrap();
+    writeln!(输出, "pub fn _sheetdb_init(ctx: &ReducerContext) {{").unwrap();
+    writeln!(输出, "    _sheetdb_sync_meta(ctx);").unwrap();
+    writeln!(输出, "}}\n").unwrap();
+    writeln!(输出, "/// 刷新内置 `_sheetdb_meta` 表的最新架构 JSON（热发布后自动调用）。").unwrap();
+    writeln!(输出, "#[reducer]").unwrap();
+    writeln!(输出, "pub fn _sheetdb_sync_meta(ctx: &ReducerContext) {{").unwrap();
+    writeln!(输出, "    let row = _SheetDbMetaRow {{ key: \"schema_json\".to_string(), value: __SHEETDB_SCHEMA_JSON.to_string() }};").unwrap();
+    writeln!(输出, "    if ctx.db._sheetdb_meta().key().find(\"schema_json\".to_string()).is_some() {{").unwrap();
+    writeln!(输出, "        ctx.db._sheetdb_meta().key().update(row);").unwrap();
+    writeln!(输出, "    }} else {{").unwrap();
+    writeln!(输出, "        ctx.db._sheetdb_meta().insert(row);").unwrap();
+    writeln!(输出, "    }}").unwrap();
     writeln!(输出, "}}\n").unwrap();
 
     // 1. 生成每张表的行级刷新函数与全表回填事务（用于热新增公式列后一键回填历史行）

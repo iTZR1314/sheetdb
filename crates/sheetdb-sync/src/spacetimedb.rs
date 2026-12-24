@@ -116,6 +116,30 @@ impl Spacetime客户端 {
         })
     }
 
+    /// 从服务端内置 `_sheetdb_meta` 表零配置拉取完整的 `工作簿架构`。
+    pub fn 拉取服务端架构(&self) -> Result<sheetdb_ir::工作簿架构> {
+        let 快照 = self.查询全表("_sheetdb_meta")?;
+        let 键位 = 快照
+            .列名列表
+            .iter()
+            .position(|列| 列 == "key")
+            .unwrap_or(0);
+        let 值位 = 快照
+            .列名列表
+            .iter()
+            .position(|列| 列 == "value")
+            .unwrap_or(1);
+
+        let 架构文本 = 快照
+            .行列表
+            .iter()
+            .find(|行| 行.get(键位).and_then(Value::as_str) == Some("schema_json"))
+            .and_then(|行| 行.get(值位).and_then(Value::as_str))
+            .context("服务端 `_sheetdb_meta` 中未找到 `schema_json`（请使用最新版 sheetdb deploy 发布）")?;
+
+        serde_json::from_str(架构文本).context("解析服务端 `_sheetdb_meta` 中的工作簿架构 JSON 失败")
+    }
+
     /// 调用服务端 Reducer（支持中文 Reducer 名，参数为 JSON 数组）。
     pub fn 调用事务(&self, 事务名: &str, 参数列表: &[Value]) -> Result<()> {
         let 路径 = format!(

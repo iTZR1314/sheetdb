@@ -80,6 +80,8 @@ pub fn 从工作簿读取架构(路径: &Path, 模块名: Option<String>) -> Res
             表映射.insert(
                 表名.clone(),
                 表定义 {
+                    域: None,
+                    区: None,
                     表名: 表名.clone(),
                     列列表: Vec::new(),
                     规则列表: Vec::new(),

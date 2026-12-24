@@ -10,8 +10,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use bridge::{从表头与公式演进单表, 从表头演进单表, 同步事件, 同步桥, 构造写入参数, 规范化第二行公式};
-pub use gridcraft::{GridCraft客户端, 列索引转字母, 解析控制令牌};
+pub use bridge::{
+    从表头与公式构建新表, 从表头与公式演进单表, 从表头演进单表, 同步事件, 同步桥, 构造写入参数,
+    是用户自建自由表, 规范化第二行公式,
+};
+pub use gridcraft::{GridCraft客户端, 列索引转字母, 表格传输通道, 解析控制令牌};
 pub use spacetimedb::{Spacetime客户端, json值转单元格文本, 百分号编码, 表快照};
 
 /// 单元格变更来源，用于严格防止 Echo Loop（回环死循环）。

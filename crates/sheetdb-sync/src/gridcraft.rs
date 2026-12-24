@@ -7,39 +7,20 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-/// GridCraft 桌面端 Control Channel 客户端（127.0.0.1:PORT，行分隔 JSON 协议）。
-pub struct GridCraft客户端 {
+/// 底层表格传输通道抽象：支持外部 TCP Control Channel 与进程内 egui 通道两种接入方式。
+pub trait 表格传输通道: Send {
+    fn 发送请求(&mut self, 方法: &str, 参数: Value) -> Result<Value>;
+}
+
+/// 基于本地 TCP NDJSON 协议的默认传输实现（对接 GridCraft `--control <PORT>`）。
+struct Tcp传输通道 {
     读取器: BufReader<TcpStream>,
     写入器: BufWriter<TcpStream>,
     下一请求号: u64,
 }
 
-impl GridCraft客户端 {
-    /// 连接本地 GridCraft 控制端口并完成令牌认证。
-    /// 若未显式传入令牌，则依次读取 `GRIDCRAFT_CONTROL_TOKEN` 环境变量与默认 `agent-control.token` 文件。
-    pub fn 连接并认证(端口: u16, 显式令牌: Option<String>) -> Result<Self> {
-        let 令牌 = 解析控制令牌(端口, 显式令牌)?;
-        let 地址 = format!("127.0.0.1:{端口}");
-        let 流 = TcpStream::connect(&地址).with_context(|| {
-            format!(
-                "无法连接 GridCraft 控制端口 {地址}，请确认已用 `--control {端口}` 启动 GridCraft"
-            )
-        })?;
-        let 读流 = 流.try_clone().context("克隆 TCP 读取句柄失败")?;
-        let mut 客户端 = Self {
-            读取器: BufReader::new(读流),
-            写入器: BufWriter::new(流),
-            下一请求号: 1,
-        };
-
-        客户端
-            .发送请求("auth", json!({ "token": 令牌 }))
-            .context("GridCraft Control Channel 令牌认证失败")?;
-        Ok(客户端)
-    }
-
-    /// 发送一条 NDJSON 请求并读取对应的单行 JSON 回复。
-    pub fn 发送请求(&mut self, 方法: &str, 参数: Value) -> Result<Value> {
+impl 表格传输通道 for Tcp传输通道 {
+    fn 发送请求(&mut self, 方法: &str, 参数: Value) -> Result<Value> {
         let 序号 = self.下一请求号;
         self.下一请求号 += 1;
 
@@ -70,6 +51,46 @@ impl GridCraft客户端 {
             bail!("GridCraft `{方法}` 执行失败：{错误文本}");
         }
     }
+}
+
+/// GridCraft 桌面端控制客户端（可走 TCP Control Channel 或桌面端进程内直连通道）。
+pub struct GridCraft客户端 {
+    传输: Box<dyn 表格传输通道>,
+}
+
+impl GridCraft客户端 {
+    /// 通过自定义底层通道构造客户端（用于桌面客户端进程内直连，免 TCP 与令牌文件）。
+    pub fn 从通道新建(传输: Box<dyn 表格传输通道>) -> Self {
+        Self { 传输 }
+    }
+
+    /// 连接本地 GridCraft 控制端口并完成令牌认证。
+    /// 若未显式传入令牌，则依次读取 `GRIDCRAFT_CONTROL_TOKEN` 环境变量与默认 `agent-control.token` 文件。
+    pub fn 连接并认证(端口: u16, 显式令牌: Option<String>) -> Result<Self> {
+        let 令牌 = 解析控制令牌(端口, 显式令牌)?;
+        let 地址 = format!("127.0.0.1:{端口}");
+        let 流 = TcpStream::connect(&地址).with_context(|| {
+            format!(
+                "无法连接 GridCraft 控制端口 {地址}，请确认已用 `--control {端口}` 启动 GridCraft"
+            )
+        })?;
+        let 读流 = 流.try_clone().context("克隆 TCP 读取句柄失败")?;
+        let mut 客户端 = Self::从通道新建(Box::new(Tcp传输通道 {
+            读取器: BufReader::new(读流),
+            写入器: BufWriter::new(流),
+            下一请求号: 1,
+        }));
+
+        客户端
+            .发送请求("auth", json!({ "token": 令牌 }))
+            .context("GridCraft Control Channel 令牌认证失败")?;
+        Ok(客户端)
+    }
+
+    /// 发送一条控制协议请求并读取对应结果。
+    pub fn 发送请求(&mut self, 方法: &str, 参数: Value) -> Result<Value> {
+        self.传输.发送请求(方法, 参数)
+    }
 
     /// 执行引擎命令（`engine.execute`）。
     pub fn 执行命令(&mut self, 命令: &str, 参数: Value) -> Result<Value> {
@@ -85,6 +106,60 @@ impl GridCraft客户端 {
     /// 获取当前工作簿摘要（含所有工作表名称、已用区域、图表等）。
     pub fn 检查工作簿(&mut self) -> Result<Value> {
         self.发送请求("document.inspect", json!({}))
+    }
+
+    /// 列出当前工作簿中所有工作表名称。
+    pub fn 列出工作表名(&mut self) -> Result<Vec<String>> {
+        let 摘要 = self.检查工作簿()?;
+        Ok(摘要
+            .get("sheets")
+            .and_then(Value::as_array)
+            .map(|表列表| {
+                表列表
+                    .iter()
+                    .filter_map(|项| {
+                        项.as_str()
+                            .or_else(|| 项.get("name").and_then(Value::as_str))
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// 若存在空的默认工作表（如新建空白工作簿自带的 `Sheet1`），将其清理掉；
+    /// 若里面已有用户数据或它本身属于受管表，则绝不删除。
+    pub fn 清理空白默认工作表(&mut self, 默认表名: &str, 受管表名列表: &[&str]) -> Result<()> {
+        if 受管表名列表.contains(&默认表名) {
+            return Ok(());
+        }
+        let 摘要 = self.检查工作簿()?;
+        let 存在 = 摘要
+            .get("sheets")
+            .and_then(Value::as_array)
+            .is_some_and(|表列表| {
+                表列表.iter().any(|项| {
+                    项.as_str() == Some(默认表名)
+                        || 项.get("name").and_then(Value::as_str) == Some(默认表名)
+                })
+            });
+        if !存在 {
+            return Ok(());
+        }
+        let 内容 = self.读取区域(默认表名, "A1:Z50")?;
+        let 全为空 = 内容
+            .iter()
+            .all(|行| 行.iter().all(|格| 格.trim().is_empty()));
+        if 全为空 {
+            let _ = self.执行命令("home.deleteSheet", json!({ "sheet": 默认表名 }));
+        }
+        Ok(())
+    }
+
+    /// 激活指定工作表标签页。
+    pub fn 激活工作表(&mut self, 工作表名: &str) -> Result<()> {
+        self.执行命令("sheet.activate", json!({ "sheet": 工作表名 }))?;
+        Ok(())
     }
 
     /// 确保名为 `工作表名` 的受管工作表存在；若不存在则自动创建。

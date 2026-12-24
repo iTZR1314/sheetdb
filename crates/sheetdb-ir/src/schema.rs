@@ -134,15 +134,49 @@ pub enum 规则类别 {
     锁定,
 }
 
-/// 单张受管数据表的完整定义。
+/// 单张受管数据表的完整定义（支持 `域 → 区 → 表` 多级无文件命名空间，无域/区时向下兼容）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct 表定义 {
+    /// 所属业务域（如 `招商域`、`财务域`）；`None` 表示默认域。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub 域: Option<String>,
+    /// 所属业务区/工作簿（如 `房源区`、`租赁区`）；`None` 表示默认区。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub 区: Option<String>,
     pub 表名: String,
     pub 列列表: Vec<列定义>,
     pub 规则列表: Vec<规则定义>,
 }
 
 impl 表定义 {
+    pub fn 所属域(&self) -> &str {
+        self.域.as_deref().unwrap_or("默认域")
+    }
+
+    pub fn 所属区(&self) -> &str {
+        self.区.as_deref().unwrap_or("默认区")
+    }
+
+    /// 完整逻辑路径：`域.区.表` / `区.表` / `表`（用于公式解析与展示）。
+    pub fn 完整路径(&self) -> String {
+        match (self.域.as_deref(), self.区.as_deref()) {
+            (Some(域), Some(区)) => format!("{域}.{区}.{}", self.表名),
+            (None, Some(区)) => format!("{区}.{}", self.表名),
+            (Some(域), None) => format!("{域}.{}", self.表名),
+            (None, None) => self.表名.clone(),
+        }
+    }
+
+    /// SpacetimeDB 物理访问器原名：`域__区__表` / `区__表` / `表`（无域无区时完全兼容旧库）。
+    pub fn 物理表名(&self) -> String {
+        match (self.域.as_deref(), self.区.as_deref()) {
+            (Some(域), Some(区)) => format!("{域}__{区}__{}", self.表名),
+            (None, Some(区)) => format!("{区}__{}", self.表名),
+            (Some(域), None) => format!("{域}__{}", self.表名),
+            (None, None) => self.表名.clone(),
+        }
+    }
+
     pub fn 主键列(&self) -> Option<&列定义> {
         self.列列表
             .iter()
@@ -154,7 +188,7 @@ impl 表定义 {
     }
 }
 
-/// 整份工作簿编译出的受管 Schema IR。
+/// 整份工作簿/数据库实例编译出的受管 Schema IR。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct 工作簿架构 {
     pub 模块名: String,
@@ -162,8 +196,61 @@ pub struct 工作簿架构 {
 }
 
 impl 工作簿架构 {
-    pub fn 查找表(&self, 表名: &str) -> Option<&表定义> {
-        self.表列表.iter().find(|表| 表.表名 == 表名)
+    /// 按完整路径、物理表名或短表名查找表定义。
+    pub fn 查找表(&self, 标识: &str) -> Option<&表定义> {
+        self.表列表
+            .iter()
+            .find(|表| 表.完整路径() == 标识 || 表.物理表名() == 标识)
+            .or_else(|| self.表列表.iter().find(|表| 表.表名 == 标识))
+    }
+
+    /// 在 `当前表` 的上下文中解析逐层省略的表引用：
+    /// - `表名`：优先匹配同域同区，再退化到全库匹配；
+    /// - `区名.表名`：优先匹配同域指定区，再退化到全库匹配；
+    /// - `域名.区名.表名`：精确匹配域、区、表。
+    pub fn 按上下文解析表(&self, 当前表: &表定义, 原始引用: &str) -> Option<&表定义> {
+        let 段落: Vec<&str> = 原始引用.split('.').map(str::trim).collect();
+        match 段落.as_slice() {
+            [表名] => self
+                .表列表
+                .iter()
+                .find(|表| 表.域 == 当前表.域 && 表.区 == 当前表.区 && 表.表名 == *表名)
+                .or_else(|| self.表列表.iter().find(|表| 表.表名 == *表名)),
+            [区名, 表名] => self
+                .表列表
+                .iter()
+                .find(|表| {
+                    表.域 == 当前表.域 && 表.区.as_deref() == Some(*区名) && 表.表名 == *表名
+                })
+                .or_else(|| {
+                    self.表列表
+                        .iter()
+                        .find(|表| 表.区.as_deref() == Some(*区名) && 表.表名 == *表名)
+                }),
+            [域名, 区名, 表名] => self.表列表.iter().find(|表| {
+                表.域.as_deref() == Some(*域名)
+                    && 表.区.as_deref() == Some(*区名)
+                    && 表.表名 == *表名
+            }),
+            _ => self.查找表(原始引用),
+        }
+    }
+
+    /// 返回按出现顺序去重的「域 → 区列表」树，供桌面端左侧导航栏展示。
+    pub fn 域区树(&self) -> Vec<(String, Vec<String>)> {
+        let mut 结果: Vec<(String, Vec<String>)> = Vec::new();
+        for 表 in &self.表列表 {
+            let 域名 = 表.所属域().to_string();
+            let 区名 = 表.所属区().to_string();
+            if let Some((_, 区列表)) = 结果.iter_mut().find(|(d, _)| d == &域名) {
+                if !区列表.contains(&区名) {
+                    区列表.push(区名);
+                }
+            } else {
+                结果.push((域名, vec![区名]));
+            }
+        }
+        结果
     }
 }
 

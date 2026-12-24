@@ -129,9 +129,9 @@ enum 子命令集 {
         /// SpacetimeDB 数据库名（如 zh-inventory）
         #[arg(long = "db")]
         库名: String,
-        /// `schema.lock.json` 路径（由 compile/build 生成）
+        /// `schema.lock.json` 路径（可选；省略时自动从服务端 `_sheetdb_meta` 表零配置拉取）
         #[arg(long = "schema")]
-        架构文件: PathBuf,
+        架构文件: Option<PathBuf>,
         /// GridCraft Control Channel 端口（启动 GridCraft 时传 `--control <PORT>`）
         #[arg(long = "gridcraft-port", default_value_t = 7979)]
         控制端口: u16,
@@ -167,7 +167,7 @@ fn main() -> Result<()> {
             println!("已生成精简进销存示例工作簿：{}", 输出路径.display());
         }
         子命令集::检查 { 输入路径, 模块名 } => {
-            let 架构 = 从工作簿读取架构(&输入路径, 模块名)?;
+            let 架构 = 读取输入架构(&输入路径, 模块名)?;
             let 已分析 = 分析架构(架构)?;
             打印分析摘要(&已分析);
         }
@@ -349,14 +349,23 @@ fn main() -> Result<()> {
             远程主机,
             容器名,
         } => {
-            let 架构文本 = std::fs::read_to_string(&架构文件)
-                .with_context(|| format!("无法读取架构文件 {}", 架构文件.display()))?;
-            let 架构: 工作簿架构 = serde_json::from_str(&架构文本)
-                .with_context(|| format!("解析架构文件 {} 失败", 架构文件.display()))?;
-
             let 服务端 = Spacetime客户端::新建(&服务地址, &库名, 服务端令牌);
             服务端.探测连通性()?;
             println!("已连接 SpacetimeDB：{服务地址}（数据库：{库名}）");
+
+            let 架构: 工作簿架构 = match &架构文件 {
+                Some(路径) => {
+                    let 架构文本 = std::fs::read_to_string(路径)
+                        .with_context(|| format!("无法读取架构文件 {}", 路径.display()))?;
+                    serde_json::from_str(&架构文本)
+                        .with_context(|| format!("解析架构文件 {} 失败", 路径.display()))?
+                }
+                None => {
+                    let 远端架构 = 服务端.拉取服务端架构()?;
+                    println!("已从服务端 `_sheetdb_meta` 零配置拉取架构（{} 张受管表）", 远端架构.表列表.len());
+                    远端架构
+                }
+            };
 
             let 表格端 = GridCraft客户端::连接并认证(控制端口, 控制令牌)?;
             println!("已连接 GridCraft Control Channel：127.0.0.1:{控制端口}");
@@ -412,9 +421,12 @@ fn main() -> Result<()> {
                                     启用手动迁移,
                                     false,
                                 )?;
-                                let 新锁 =
-                                    std::fs::read_to_string(构建输出目录.join("schema.lock.json"))?;
-                                std::fs::write(&架构文件, 新锁)?;
+                                if let Some(ref 路径) = 架构文件 {
+                                    let 新锁 = std::fs::read_to_string(
+                                        构建输出目录.join("schema.lock.json"),
+                                    )?;
+                                    std::fs::write(路径, 新锁)?;
+                                }
                                 Ok(())
                             })();
                             match 热发布结果 {
@@ -523,7 +535,8 @@ fn 发布模块(
              grep -q 'mod sheetdb_mig;' src/lib.rs || echo 'mod sheetdb_mig;' >> src/lib.rs; \
              cargo build --release --target wasm32-unknown-unknown --target-dir /tmp/sheetdb_219_wasm_target; \
              docker cp \"$WASM\" {容器名}:/tmp/{产物名}.wasm; \
-             docker exec {容器名} spacetime publish --server http://127.0.0.1:3000 -y --bin-path /tmp/{产物名}.wasm {库名}"
+             docker exec {容器名} spacetime publish --server http://127.0.0.1:3000 -y --bin-path /tmp/{产物名}.wasm {库名}; \
+             docker exec {容器名} spacetime call --server http://127.0.0.1:3000 {库名} sheetdb_sync_meta"
         )
     } else {
         format!(
@@ -532,7 +545,8 @@ fn 发布模块(
              cargo build --release --target wasm32-unknown-unknown --target-dir /tmp/sheetdb_219_wasm_target; \
              WASM=/tmp/sheetdb_219_wasm_target/wasm32-unknown-unknown/release/{产物名}.wasm; \
              docker cp \"$WASM\" {容器名}:/tmp/{产物名}.wasm; \
-             docker exec {容器名} spacetime publish --server http://127.0.0.1:3000 -y {清空参数} --bin-path /tmp/{产物名}.wasm {库名}"
+             docker exec {容器名} spacetime publish --server http://127.0.0.1:3000 -y {清空参数} --bin-path /tmp/{产物名}.wasm {库名}; \
+             docker exec {容器名} spacetime call --server http://127.0.0.1:3000 {库名} sheetdb_sync_meta"
         )
     };
     let 远端状态 = Command::new("ssh")
@@ -551,7 +565,7 @@ fn 执行编译(
     模块名: Option<String>,
     允许破坏性变更: bool,
 ) -> Result<已分析架构> {
-    let 架构 = 从工作簿读取架构(输入路径, 模块名)?;
+    let 架构 = 读取输入架构(输入路径, 模块名)?;
     let 已分析 = 分析架构(架构)?;
 
     // 若输出目录已存在 schema.lock.json，执行 Schema 演进检查
@@ -579,6 +593,24 @@ fn 执行编译(
     打印分析摘要(&已分析);
     println!("已生成 SpacetimeDB 2.x 模块源码：{}", 输出目录.display());
     Ok(已分析)
+}
+
+fn 读取输入架构(输入路径: &PathBuf, 模块名: Option<String>) -> Result<工作簿架构> {
+    let 是json = 输入路径
+        .extension()
+        .and_then(|扩展名| 扩展名.to_str())
+        .is_some_and(|扩展名| 扩展名.eq_ignore_ascii_case("json"));
+    if 是json {
+        let 内容 = std::fs::read_to_string(输入路径)
+            .with_context(|| format!("无法读取架构 JSON：{}", 输入路径.display()))?;
+        let mut 架构: 工作簿架构 = serde_json::from_str(&内容)
+            .with_context(|| format!("架构 JSON 格式非法：{}", 输入路径.display()))?;
+        if let Some(新名) = 模块名 {
+            架构.模块名 = 新名;
+        }
+        return Ok(架构);
+    }
+    从工作簿读取架构(输入路径, 模块名)
 }
 
 fn 打印分析摘要(已分析: &已分析架构) {

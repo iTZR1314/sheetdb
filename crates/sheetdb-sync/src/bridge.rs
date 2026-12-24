@@ -55,8 +55,13 @@ impl 同步桥 {
     /// 首次连接时初始化所有受管工作表、拉取全量服务端数据、配置视觉分区样式与外键/枚举下拉框。
     pub fn 初始化同步(&mut self) -> Result<Vec<同步事件>> {
         let 事件列表 = self.全量下行同步(true)?;
+        let 受管表名列表: Vec<&str> = self.架构.表列表.iter().map(|表| 表.表名.as_str()).collect();
+        self.表格端.清理空白默认工作表("Sheet1", &受管表名列表)?;
         self.自动配置双区视觉样式()?;
         self.自动配置下拉验证()?;
+        if let Some(首表) = self.架构.表列表.first() {
+            let _ = self.表格端.激活工作表(&首表.表名);
+        }
         Ok(事件列表)
     }
 
@@ -114,10 +119,10 @@ impl 同步桥 {
         Ok(())
     }
 
-    /// 扫描所有受管工作表的第 1 行表头与第 2 行公式，若检测到受管列新增、删除或公式变更
-    ///（忽略空表头与 `#` 注释列），返回演进后的新架构与差异报告，供 `sheetdb sync` 自动热发布。
+    /// 扫描工作簿中所有受管表（列增删与公式变更）以及新增的非 `#` 工作表（需已填写第 1 行表头），
+    /// 忽略 `#` 开头的用户自建表、`#` 注释列与空表头列，返回演进后的新架构与差异报告。
     pub fn 检测表头演进(&mut self) -> Result<Option<(工作簿架构, 架构差异报告)>> {
-        let 新表列表 = self
+        let mut 新表列表 = self
             .架构
             .表列表
             .iter()
@@ -137,6 +142,33 @@ impl 同步桥 {
                 Ok(从表头与公式演进单表(&self.架构, 旧表, &表头行, &第二行公式))
             })
             .collect::<Result<Vec<_>>>()?;
+
+        let 已有表名: HashSet<String> = self
+            .架构
+            .表列表
+            .iter()
+            .map(|表| 表.表名.clone())
+            .collect();
+        for 工作表名 in self.表格端.列出工作表名()? {
+            if 已有表名.contains(&工作表名) || 是用户自建自由表(&工作表名) {
+                continue;
+            }
+            let 表头行 = self
+                .表格端
+                .读取区域(&工作表名, "A1:Z1")?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let 第二行公式 = self
+                .表格端
+                .读取公式区域(&工作表名, "A2:Z2")?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(新表) = 从表头与公式构建新表(&self.架构, &工作表名, &表头行, &第二行公式) {
+                新表列表.push(新表);
+            }
+        }
 
         let 新架构 = 工作簿架构 {
             模块名: self.架构.模块名.clone(),
@@ -572,12 +604,12 @@ fn 推导下拉列表规则(架构: &工作簿架构) -> Vec<(String, usize, Str
                 if !已配置.insert((表.表名.clone(), 目标列索引)) {
                     continue;
                 }
-                let Some(源表) = 架构.查找表(&源表名) else { continue };
+                let Some(源表) = 架构.按上下文解析表(表, &源表名) else { continue };
                 let Some(源列索引) = 源表.列列表.iter().position(|c| c.列名 == 源列名) else {
                     continue;
                 };
                 let 源列字母 = 列索引转字母(源列索引);
-                let 公式来源 = format!("={源表名}!${源列字母}$2:${源列字母}$500");
+                let 公式来源 = format!("={}!${源列字母}$2:${源列字母}$500", 源表.表名);
                 结果.push((
                     表.表名.clone(),
                     目标列索引,
@@ -693,6 +725,8 @@ pub fn 从表头与公式演进单表(
         if 原始公式.starts_with('=') {
             let 规范公式 = 规范化第二行公式(原始公式, 表头行);
             let 临时表 = 表定义 {
+                域: 旧表.域.clone(),
+                区: 旧表.区.clone(),
                 表名: 旧表.表名.clone(),
                 列列表: 旧表.列列表.iter().chain(新列列表.iter()).cloned().collect(),
                 规则列表: 旧表.规则列表.clone(),
@@ -726,10 +760,133 @@ pub fn 从表头与公式演进单表(
     }
 
     表定义 {
+        域: 旧表.域.clone(),
+        区: 旧表.区.clone(),
         表名: 旧表.表名.clone(),
         列列表: 新列列表,
         规则列表: 旧表.规则列表.clone(),
     }
+}
+
+/// 判断工作表名是否为「用户自建自由表」：
+/// - 以 `#` 开头（如 `#经营看板`、`#草稿`）：明确为用户自建表，永不发布到服务器；
+/// - 以 `_` 开头（如 `_SheetDB`、`_sheetdb_meta`）：内部系统表，不作为业务表自动建表。
+pub fn 是用户自建自由表(工作表名: &str) -> bool {
+    let 裁剪 = 工作表名.trim();
+    裁剪.is_empty() || 裁剪.starts_with('#') || 裁剪.starts_with('_')
+}
+
+/// 从新建的非 `#` 工作表的第 1 行表头与第 2 行样例/公式推断新表定义（忽略空表头与 `#` 注释列）。
+/// 若该表尚无任何有效受管表头（如刚点 `+` 建出的空白表），返回 `None`。
+pub fn 从表头与公式构建新表(
+    架构: &工作簿架构,
+    表名: &str,
+    表头行: &[String],
+    第二行公式: &[String],
+) -> Option<表定义> {
+    if 是用户自建自由表(表名) {
+        return None;
+    }
+
+    let 有效列对: Vec<(usize, String)> = 表头行
+        .iter()
+        .enumerate()
+        .filter_map(|(列索引, 原始名)| {
+            let 裁剪 = 原始名.trim();
+            if 裁剪.is_empty() || 裁剪.starts_with('#') {
+                None
+            } else {
+                Some((列索引, 裁剪.to_string()))
+            }
+        })
+        .collect();
+    if 有效列对.is_empty() {
+        return None;
+    }
+
+    // 先构建输入列骨架，供同表第 2 行公式做类型推导
+    let mut 临时列列表: Vec<列定义> = 有效列对
+        .iter()
+        .enumerate()
+        .map(|(顺序, (列索引, 列名))| {
+            let 样例 = 第二行公式.get(*列索引).map(|s| s.trim()).unwrap_or("");
+            let 是公式 = 样例.starts_with('=');
+            let 角色 = if 顺序 == 0 {
+                if !是公式 && 样例.is_empty() && (列名.ends_with("号") || 列名.eq_ignore_ascii_case("id")) {
+                    列角色::自增主键
+                } else {
+                    列角色::主键
+                }
+            } else {
+                列角色::普通列
+            };
+            let 类型 = if 角色 == 列角色::自增主键 {
+                列类型::无符号64
+            } else if 是公式 {
+                列类型::整数64
+            } else {
+                推断样例列类型(样例)
+            };
+            列定义 {
+                列名: 列名.clone(),
+                类型,
+                角色,
+                模式: 列模式::输入,
+                公式: None,
+                备注: Some("由桌面端新建表热发布".to_string()),
+            }
+        })
+        .collect();
+
+    // 再解析第 2 行公式并精确推导返回类型
+    let 临时表 = 表定义 {
+        域: None,
+        区: None,
+        表名: 表名.to_string(),
+        列列表: 临时列列表.clone(),
+        规则列表: Vec::new(),
+    };
+    let mut 临时架构 = 架构.clone();
+    临时架构.表列表.push(临时表.clone());
+    for (顺序, (列索引, _)) in 有效列对.iter().enumerate() {
+        let 样例 = 第二行公式.get(*列索引).map(|s| s.trim()).unwrap_or("");
+        if 样例.starts_with('=') && 顺序 > 0 {
+            let 规范公式 = 规范化第二行公式(样例, 表头行);
+            let 类型 = 推导公式返回类型(&临时架构, &临时表, &规范公式).unwrap_or(列类型::整数64);
+            let 模式 = if 公式为增量聚合(&规范公式) {
+                列模式::增量聚合
+            } else {
+                列模式::响应式
+            };
+            临时列列表[顺序].类型 = 类型;
+            临时列列表[顺序].模式 = 模式;
+            临时列列表[顺序].公式 = Some(规范公式);
+        }
+    }
+
+    Some(表定义 {
+        域: None,
+        区: None,
+        表名: 表名.to_string(),
+        列列表: 临时列列表,
+        规则列表: Vec::new(),
+    })
+}
+
+fn 推断样例列类型(样例: &str) -> 列类型 {
+    if 样例.is_empty() {
+        return 列类型::字符串;
+    }
+    if 样例.eq_ignore_ascii_case("true") || 样例.eq_ignore_ascii_case("false") {
+        return 列类型::布尔;
+    }
+    if 样例.parse::<i64>().is_ok() {
+        return 列类型::整数64;
+    }
+    if 样例.parse::<f64>().is_ok() {
+        return 列类型::浮点64;
+    }
+    列类型::字符串
 }
 
 /// 兼容旧调用的简化入口（不带第 2 行公式）。
@@ -831,6 +988,8 @@ mod tests {
     #[test]
     fn 表头演进忽略空列与井号注释列() {
         let 旧表 = 表定义 {
+            域: None,
+            区: None,
             表名: "商品表".into(),
             列列表: vec![
                 列定义 {
@@ -873,6 +1032,8 @@ mod tests {
     #[test]
     fn 第二行公式自动规范化并推导响应式公式列类型() {
         let 旧表 = 表定义 {
+            域: None,
+            区: None,
             表名: "出入库流水".into(),
             列列表: vec![
                 列定义 {
@@ -908,5 +1069,28 @@ mod tests {
         assert_eq!(含税列.类型, 列类型::整数64);
         assert_eq!(含税列.模式, 列模式::响应式);
         assert_eq!(含税列.公式.as_deref(), Some("=[@金额] * 113 / 100"));
+    }
+
+    #[test]
+    fn 井号开头工作表视为用户自建表而普通表自动识别建表() {
+        let 空架构 = 工作簿架构 {
+            模块名: "parkwise".into(),
+            表列表: vec![],
+        };
+        let 表头 = vec!["工单号".into(), "房间号".into(), "维修费".into(), "#内部备注".into()];
+        let 第二行 = vec!["".into(), "A座-301".into(), "350".into(), "仅本地可见".into()];
+
+        assert!(是用户自建自由表("#经营看板"));
+        assert!(从表头与公式构建新表(&空架构, "#经营看板", &表头, &第二行).is_none());
+        assert!(从表头与公式构建新表(&空架构, "Sheet2", &[], &[]).is_none());
+
+        let 新表 = 从表头与公式构建新表(&空架构, "报修工单", &表头, &第二行)
+            .expect("普通工作表应被识别为新受管表");
+        let 列名们: Vec<&str> = 新表.列列表.iter().map(|c| c.列名.as_str()).collect();
+        assert_eq!(列名们, vec!["工单号", "房间号", "维修费"]);
+        assert_eq!(新表.列列表[0].角色, 列角色::自增主键);
+        assert_eq!(新表.列列表[0].类型, 列类型::无符号64);
+        assert_eq!(新表.列列表[1].类型, 列类型::字符串);
+        assert_eq!(新表.列列表[2].类型, 列类型::整数64);
     }
 }
