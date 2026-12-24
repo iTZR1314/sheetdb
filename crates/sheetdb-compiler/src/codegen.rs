@@ -145,9 +145,10 @@ fn 生成事务源码(已分析: &已分析架构) -> String {
     writeln!(输出, "    Set(&'a str, i64),").unwrap();
     writeln!(输出, "}}\n").unwrap();
 
-    // 1. 生成每张表的行级刷新函数（按列级拓扑序重算响应式列，并向下游剪枝级联）
+    // 1. 生成每张表的行级刷新函数与全表回填事务（用于热新增公式列后一键回填历史行）
     for 表 in &已分析.架构.表列表 {
         生成刷新辅助函数(已分析, 表, &mut 输出);
+        生成全表回填事务(表, &mut 输出);
     }
 
     // 2. 生成每个 IVM 绑定的增量计算函数
@@ -296,6 +297,41 @@ fn 生成刷新辅助函数(已分析: &已分析架构, 表: &表定义, 输出
     // 仅当被下游依赖的列值真正变化时，向下游反向引用表级联刷新（值未变则剪枝终止）
     生成反向引用级联(已分析, 表, "existed", "saved", false, 输出);
 
+    writeln!(输出, "    Ok(())").unwrap();
+    writeln!(输出, "}}\n").unwrap();
+}
+
+/// 生成全表历史行回填 Reducer（热新增或修改响应式公式列后自动调用）。
+fn 生成全表回填事务(表: &表定义, 输出: &mut String) {
+    let 主键 = 表.主键列().unwrap();
+    let 访问器名 = 转蛇形命名(&表.表名);
+    let 主键克隆 = if 主键.类型 == 列类型::字符串 {
+        format!("r.{}.clone()", 主键.列名)
+    } else {
+        format!("r.{}", 主键.列名)
+    };
+    let 主键传参 = rust传引用(主键.类型, "pk");
+
+    writeln!(
+        输出,
+        "/// 重算 `{}` 全表所有行的响应式公式列（用于热新增/修改公式列后回填历史数据）。",
+        表.表名
+    )
+    .unwrap();
+    writeln!(输出, "#[reducer]").unwrap();
+    writeln!(
+        输出,
+        "pub fn refresh_all_{访问器名}(ctx: &ReducerContext) -> Result<(), String> {{"
+    )
+    .unwrap();
+    writeln!(
+        输出,
+        "    let pks: Vec<_> = ctx.db.{访问器名}().iter().map(|r| {主键克隆}).collect();"
+    )
+    .unwrap();
+    writeln!(输出, "    for pk in pks {{").unwrap();
+    writeln!(输出, "        refresh_{访问器名}_row(ctx, {主键传参}, &[])?;").unwrap();
+    writeln!(输出, "    }}").unwrap();
     writeln!(输出, "    Ok(())").unwrap();
     writeln!(输出, "}}\n").unwrap();
 }

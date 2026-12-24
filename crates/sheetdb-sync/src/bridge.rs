@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 use sheetdb_ir::{
     二元运算, 列定义, 列模式, 列类型, 列角色, 字面量, 对比架构, 工作簿架构, 架构差异报告,
-    解析公式, 表定义, 表达式, 规则类别, 转蛇形命名,
+    推导公式返回类型, 解析公式, 表定义, 表达式, 规则类别, 转蛇形命名,
 };
 
 use crate::gridcraft::{GridCraft客户端, 列索引转字母};
@@ -91,6 +91,7 @@ impl 同步桥 {
                         Some("#667085"),
                         None,
                     )?;
+                    self.表格端.设置禁止手工输入(&表.表名, &数据区域)?;
                 } else {
                     self.表格端
                         .设置区域样式(&表.表名, &数据区域, Some("none"), None, None)?;
@@ -113,17 +114,27 @@ impl 同步桥 {
         Ok(())
     }
 
-    /// 扫描所有受管工作表的第 1 行表头，若检测到受管列新增或删除（忽略空列与 `#` 注释列），
-    /// 返回演进后的新架构与差异报告，供 `sheetdb sync` 自动热发布。
+    /// 扫描所有受管工作表的第 1 行表头与第 2 行公式，若检测到受管列新增、删除或公式变更
+    ///（忽略空表头与 `#` 注释列），返回演进后的新架构与差异报告，供 `sheetdb sync` 自动热发布。
     pub fn 检测表头演进(&mut self) -> Result<Option<(工作簿架构, 架构差异报告)>> {
         let 新表列表 = self
             .架构
             .表列表
             .iter()
             .map(|旧表| {
-                let 行组 = self.表格端.读取区域(&旧表.表名, "A1:Z1")?;
-                let 表头行 = 行组.into_iter().next().unwrap_or_default();
-                Ok(从表头演进单表(旧表, &表头行))
+                let 表头行 = self
+                    .表格端
+                    .读取区域(&旧表.表名, "A1:Z1")?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let 第二行公式 = self
+                    .表格端
+                    .读取公式区域(&旧表.表名, "A2:Z2")?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                Ok(从表头与公式演进单表(&self.架构, 旧表, &表头行, &第二行公式))
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -139,8 +150,17 @@ impl 同步桥 {
         }
     }
 
-    /// 热发布成功后就地切换同步桥内部架构，刷新 GridCraft 表头样式、下拉框与最新数据。
-    pub fn 应用新架构(&mut self, 新架构: 工作簿架构) -> Result<Vec<同步事件>> {
+    /// 热发布成功后：调用服务端 `refresh_all_<表>` 回填受影响表的历史公式列，
+    /// 并切换同步桥内部架构刷新 GridCraft 表头样式、下拉框与最新数据。
+    pub fn 应用新架构并回填(
+        &mut self,
+        新架构: 工作簿架构,
+        需回填表列表: &[String],
+    ) -> Result<Vec<同步事件>> {
+        for 表名 in 需回填表列表 {
+            let 事务名 = format!("refresh_all_{}", 转蛇形命名(表名));
+            self.服务端.调用事务(&事务名, &[])?;
+        }
         self.表状态集合 = 新架构
             .表列表
             .iter()
@@ -336,8 +356,9 @@ impl 同步桥 {
                 .collect();
 
             let mut 现存主键集: HashSet<String> = HashSet::new();
+            let mut 末尾已遇空行 = false;
 
-            // 1. 扫描当前非空行：按主键识别「新增行」与「修改行」
+            // 1. 扫描当前非空行：按主键识别「新增行」与「修改行」；表尾隔空行后的杂项一律禁止并清理
             for (偏移, 行文本) in 当前矩阵.iter().enumerate() {
                 let 表格行号 = 偏移 + 2;
                 let 规范行: Vec<String> = (0..表.列列表.len())
@@ -345,6 +366,26 @@ impl 同步桥 {
                     .collect();
 
                 if 规范行.iter().all(String::is_empty) {
+                    if 偏移 >= 已有行数 {
+                        末尾已遇空行 = true;
+                    }
+                    continue;
+                }
+
+                // 禁止在受管数据表下方隔空行填写总计/杂项：自动清空并提示
+                if 偏移 >= 已有行数 && 末尾已遇空行 {
+                    for 列号 in 0..表.列列表.len() {
+                        if !规范行[列号].is_empty() {
+                            let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
+                            let _ = self.表格端.写入单元格(&表.表名, &地址, "");
+                        }
+                    }
+                    事件列表.push(同步事件::服务端拒绝 {
+                        表名: 表.表名.clone(),
+                        行号: 表格行号,
+                        原因: "禁止在受管表下方隔空行填写汇总或杂项，请移至右侧自由区或独立工作表"
+                            .into(),
+                    });
                     continue;
                 }
 
@@ -631,33 +672,156 @@ fn 提取等值枚举(节点: &表达式) -> Option<(String, Vec<String>)> {
     目标列名.map(|列| (列, 选项列表))
 }
 
-/// 根据 GridCraft 受管工作表第 1 行表头按边界约定演进单表定义：
+/// 根据 GridCraft 受管工作表第 1 行表头与第 2 行公式按边界约定演进单表定义：
 /// - 表头为空：自由区，忽略；
 /// - 表头以 `#` 开头：本地注释/草稿列，不发布到服务器；
-/// - 表头非空且不以 `#` 开头：受管列（已有列保留原定义，新增列默认为 `字符串` + `输入`）。
-pub fn 从表头演进单表(旧表: &表定义, 表头行: &[String]) -> 表定义 {
-    let 新列列表: Vec<列定义> = 表头行
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        .map(|列名| match 旧表.查找列(列名) {
-            Some(旧列) => 旧列.clone(),
-            None => 列定义 {
+/// - 第 2 行以 `=` 开头：自动识别为公式列（支持 `=[@金额]*113/100` 与 `=E2*113/100`），自动推导类型与模式；
+/// - 其余非空表头：已有列保留原定义，新增列默认为 `字符串` + `输入`。
+pub fn 从表头与公式演进单表(
+    完整架构: &工作簿架构,
+    旧表: &表定义,
+    表头行: &[String],
+    第二行公式: &[String],
+) -> 表定义 {
+    let mut 新列列表: Vec<列定义> = Vec::new();
+    for (列索引, 原始表头) in 表头行.iter().enumerate() {
+        let 列名 = 原始表头.trim();
+        if 列名.is_empty() || 列名.starts_with('#') {
+            continue;
+        }
+        let 原始公式 = 第二行公式.get(列索引).map(String::as_str).unwrap_or("").trim();
+        if 原始公式.starts_with('=') {
+            let 规范公式 = 规范化第二行公式(原始公式, 表头行);
+            let 临时表 = 表定义 {
+                表名: 旧表.表名.clone(),
+                列列表: 旧表.列列表.iter().chain(新列列表.iter()).cloned().collect(),
+                规则列表: 旧表.规则列表.clone(),
+            };
+            let 推导类型 = 推导公式返回类型(完整架构, &临时表, &规范公式).unwrap_or(列类型::整数64);
+            let 模式 = if 公式为增量聚合(&规范公式) {
+                列模式::增量聚合
+            } else {
+                列模式::响应式
+            };
+            新列列表.push(列定义 {
+                列名: 列名.to_string(),
+                类型: 推导类型,
+                角色: 列角色::普通列,
+                模式,
+                公式: Some(规范公式),
+                备注: Some("由 GridCraft 公式热演进".into()),
+            });
+        } else if let Some(旧列) = 旧表.查找列(列名) {
+            新列列表.push(旧列.clone());
+        } else {
+            新列列表.push(列定义 {
                 列名: 列名.to_string(),
                 类型: 列类型::字符串,
                 角色: 列角色::普通列,
                 模式: 列模式::输入,
                 公式: None,
                 备注: Some("由 GridCraft 表头热新增".into()),
-            },
-        })
-        .collect();
+            });
+        }
+    }
 
     表定义 {
         表名: 旧表.表名.clone(),
         列列表: 新列列表,
         规则列表: 旧表.规则列表.clone(),
     }
+}
+
+/// 兼容旧调用的简化入口（不带第 2 行公式）。
+pub fn 从表头演进单表(旧表: &表定义, 表头行: &[String]) -> 表定义 {
+    let 空架构 = 工作簿架构 {
+        模块名: String::new(),
+        表列表: vec![旧表.clone()],
+    };
+    从表头与公式演进单表(&空架构, 旧表, 表头行, &[])
+}
+
+/// 把第 2 行的 Excel A1 风格同表引用（如 `=E2 * 113 / 100` 或 `=$E$2*1.13`）
+/// 自动规范化为 SheetDB 结构化引用（如 `=[@金额] * 113 / 100`），保留字符串字面量与已有结构化引用不变。
+pub fn 规范化第二行公式(公式: &str, 表头行: &[String]) -> String {
+    let 字符集: Vec<char> = 公式.chars().collect();
+    let mut 结果 = String::with_capacity(公式.len() + 16);
+    let mut i = 0;
+    let mut 在引号内 = false;
+
+    while i < 字符集.len() {
+        let ch = 字符集[i];
+        if ch == '"' {
+            在引号内 = !在引号内;
+            结果.push(ch);
+            i += 1;
+            continue;
+        }
+        if !在引号内 && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let 前一字符合法 = i == 0
+                || !matches!(
+                    字符集[i - 1],
+                    'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '@' | '[' | '.' | '!'
+                ) && 字符集[i - 1].is_ascii();
+            if 前一字符合法 {
+                let mut j = i;
+                if 字符集.get(j) == Some(&'$') {
+                    j += 1;
+                }
+                let 字母起 = j;
+                while j < 字符集.len() && 字符集[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let 字母止 = j;
+                if 字母止 > 字母起 && 字母止 - 字母起 <= 2 {
+                    if 字符集.get(j) == Some(&'$') {
+                        j += 1;
+                    }
+                    if 字符集.get(j) == Some(&'2') {
+                        let 后一字符 = 字符集.get(j + 1).copied();
+                        let 后一字符合法 = 后一字符.is_none_or(|c| {
+                            !c.is_alphanumeric() && c != '_' && c != '(' && c != '[' && c != '!'
+                        });
+                        if 后一字符合法 {
+                            let 列字母: String = 字符集[字母起..字母止].iter().collect();
+                            if let Some(列索引) = 字母转列索引(&列字母) {
+                                if let Some(列名) = 表头行
+                                    .get(列索引)
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                                {
+                                    结果.push_str(&format!("[@{列名}]"));
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        结果.push(ch);
+        i += 1;
+    }
+    结果
+}
+
+fn 字母转列索引(字母: &str) -> Option<usize> {
+    let mut 值 = 0_usize;
+    for ch in 字母.chars() {
+        if !ch.is_ascii_alphabetic() {
+            return None;
+        }
+        值 = 值 * 26 + (ch.to_ascii_uppercase() as usize - 'A' as usize + 1);
+    }
+    值.checked_sub(1)
+}
+
+fn 公式为增量聚合(公式: &str) -> bool {
+    let 大写 = 公式.to_ascii_uppercase();
+    ["SUMIFS(", "COUNTIFS(", "AVERAGEIFS(", "MINIFS(", "MAXIFS("]
+        .iter()
+        .any(|关键字| 大写.contains(关键字))
 }
 
 #[cfg(test)]
@@ -704,5 +868,45 @@ mod tests {
         assert_eq!(列名们, vec!["商品编码", "单价", "备注"]);
         assert_eq!(新表.列列表[2].类型, 列类型::字符串);
         assert_eq!(新表.列列表[2].模式, 列模式::输入);
+    }
+
+    #[test]
+    fn 第二行公式自动规范化并推导响应式公式列类型() {
+        let 旧表 = 表定义 {
+            表名: "出入库流水".into(),
+            列列表: vec![
+                列定义 {
+                    列名: "单据号".into(),
+                    类型: 列类型::无符号64,
+                    角色: 列角色::自增主键,
+                    模式: 列模式::输入,
+                    公式: None,
+                    备注: None,
+                },
+                列定义 {
+                    列名: "金额".into(),
+                    类型: 列类型::整数64,
+                    角色: 列角色::普通列,
+                    模式: 列模式::响应式,
+                    公式: Some("=100".into()),
+                    备注: None,
+                },
+            ],
+            规则列表: vec![],
+        };
+        let 架构 = 工作簿架构 {
+            模块名: "t".into(),
+            表列表: vec![旧表.clone()],
+        };
+        let 表头 = vec!["单据号".into(), "金额".into(), "含税金额".into()];
+        let 第二行公式 = vec!["1".into(), "100".into(), "=B2 * 113 / 100".into()];
+
+        let 新表 = 从表头与公式演进单表(&架构, &旧表, &表头, &第二行公式);
+        assert_eq!(新表.列列表.len(), 3);
+        let 含税列 = &新表.列列表[2];
+        assert_eq!(含税列.列名, "含税金额");
+        assert_eq!(含税列.类型, 列类型::整数64);
+        assert_eq!(含税列.模式, 列模式::响应式);
+        assert_eq!(含税列.公式.as_deref(), Some("=[@金额] * 113 / 100"));
     }
 }

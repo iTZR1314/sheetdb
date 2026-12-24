@@ -107,15 +107,26 @@ impl GridCraft客户端 {
 
     /// 读取指定工作表某区域的二维单元格文本（自动兼容 GridCraft 返回格式）。
     pub fn 读取区域(&mut self, 工作表名: &str, 范围: &str) -> Result<Vec<Vec<String>>> {
+        self.读取区域内部(工作表名, 范围, false)
+    }
+
+    /// 读取指定工作表某区域的原始公式文本（带 `formulas: true`，非公式格返回普通文本）。
+    pub fn 读取公式区域(&mut self, 工作表名: &str, 范围: &str) -> Result<Vec<Vec<String>>> {
+        self.读取区域内部(工作表名, 范围, true)
+    }
+
+    fn 读取区域内部(&mut self, 工作表名: &str, 范围: &str, 读取公式: bool) -> Result<Vec<Vec<String>>> {
         let 结果 = self.发送请求(
             "sheet.read",
             json!({
                 "sheet": 工作表名,
                 "range": 范围,
+                "formulas": 读取公式,
             }),
         )?;
         let 原始行数组 = 结果
             .get("values")
+            .or_else(|| 结果.get("formulas"))
             .or_else(|| 结果.get("rows"))
             .or_else(|| 结果.get("cells"))
             .and_then(Value::as_array)
@@ -169,6 +180,24 @@ impl GridCraft客户端 {
                 "errorStyle": "stop",
                 "errorTitle": 错误标题,
                 "errorMessage": 错误提示,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// 为服务端自动计算列设置禁止手工输入验证（`=FALSE` Stop 拦截，不影响服务端 `cell.set` 写入）。
+    pub fn 设置禁止手工输入(&mut self, 工作表名: &str, 区域: &str) -> Result<()> {
+        self.执行命令("sheet.activate", json!({ "sheet": 工作表名 }))?;
+        self.执行命令(
+            "data.validation",
+            json!({
+                "range": 区域,
+                "type": "custom",
+                "formula1": "=FALSE",
+                "ignoreBlank": false,
+                "errorStyle": "stop",
+                "errorTitle": "禁止手工填写",
+                "errorMessage": "该列由服务端自动计算，禁止手写内容或汇总！汇总与图表请放到右侧自由区或独立工作表。",
             }),
         )?;
         Ok(())

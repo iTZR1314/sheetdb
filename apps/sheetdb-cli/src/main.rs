@@ -12,7 +12,9 @@ use sheetdb_compiler::{
     从工作簿读取架构, 写出进销存示例工作簿, 生成SpacetimeDB模块, 生成删列迁移函数源码,
 };
 use sheetdb_ir::{分析架构, 对比架构, 工作簿架构, 已分析架构};
-use sheetdb_sync::{GridCraft客户端, Spacetime客户端, 从表头演进单表, 同步事件, 同步桥};
+use sheetdb_sync::{
+    GridCraft客户端, Spacetime客户端, 从表头与公式演进单表, 同步事件, 同步桥,
+};
 
 #[derive(Parser)]
 #[command(name = "sheetdb", version, about = "把 GridCraft / Excel 公式编译为 SpacetimeDB 2.x WASM 模块")]
@@ -272,9 +274,17 @@ fn main() -> Result<()> {
                 .表列表
                 .iter()
                 .map(|旧表| {
-                    let 行组 = 表格端.读取区域(&旧表.表名, "A1:Z1")?;
-                    let 表头行 = 行组.into_iter().next().unwrap_or_default();
-                    Ok(从表头演进单表(旧表, &表头行))
+                    let 表头行 = 表格端
+                        .读取区域(&旧表.表名, "A1:Z1")?
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    let 第二行公式 = 表格端
+                        .读取公式区域(&旧表.表名, "A2:Z2")?
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    Ok(从表头与公式演进单表(&旧架构, 旧表, &表头行, &第二行公式))
                 })
                 .collect::<Result<Vec<_>>>()?;
 
@@ -409,8 +419,18 @@ fn main() -> Result<()> {
                             })();
                             match 热发布结果 {
                                 Ok(()) => {
-                                    println!("[表头自动演进] 热发布成功，正在刷新 GridCraft 视图...");
-                                    if let Ok(事件) = 桥.应用新架构(新架构) {
+                                    let 需回填表: Vec<String> = 新架构
+                                        .表列表
+                                        .iter()
+                                        .filter(|表| {
+                                            表.列列表
+                                                .iter()
+                                                .any(|列| 列.模式 == sheetdb_ir::列模式::响应式)
+                                        })
+                                        .map(|表| 表.表名.clone())
+                                        .collect();
+                                    println!("[表头自动演进] 热发布成功，正在回填全表历史公式并刷新 GridCraft...");
+                                    if let Ok(事件) = 桥.应用新架构并回填(新架构, &需回填表) {
                                         打印同步事件(&事件);
                                     }
                                 }
