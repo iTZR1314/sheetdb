@@ -34,10 +34,6 @@ const DEFAULT_SERVER_URL: &str = "http://100.78.159.43:32100";
 const DEFAULT_AUTH_URL: &str = "http://100.78.159.43:32101";
 const DEFAULT_ADMIN_KEY: &str = "sheetdb-admin-2026";
 const DEFAULT_DATABASE: &str = "parkwise";
-const PARKWISE_CLOUD_URL: &str = "https://kwzg.yizuw.cn";
-const PARKWISE_STAGING_URL: &str = "https://yz.furong.org";
-const PARKWISE_DEFAULT_DB: &str = "yizu-server-yz18m";
-const DEFAULT_COMPANY: &str = "mingde";
 const DEFAULT_REMOTE_HOST: &str = "zhoumaosen@100.78.159.43";
 const DEFAULT_CONTAINER: &str = "sheetdb-stdb";
 const DEFAULT_POLL_MS: u64 = 500;
@@ -63,12 +59,12 @@ pub struct SheetDbConfig {
 impl Default for SheetDbConfig {
     fn default() -> Self {
         Self {
-            server_url: PARKWISE_CLOUD_URL.to_string(),
-            auth_url: String::new(),
-            database: PARKWISE_DEFAULT_DB.to_string(),
-            company: DEFAULT_COMPANY.to_string(),
-            username: String::new(),
-            password: String::new(),
+            server_url: DEFAULT_SERVER_URL.to_string(),
+            auth_url: DEFAULT_AUTH_URL.to_string(),
+            database: DEFAULT_DATABASE.to_string(),
+            company: String::new(),
+            username: "admin".to_string(),
+            password: "123456".to_string(),
             show_password: false,
             auto_login: true,
             remote_host: DEFAULT_REMOTE_HOST.to_string(),
@@ -1621,11 +1617,11 @@ pub fn show_dialog(app: &mut SheetApp, ctx: &egui::Context) {
         return;
     }
     let mut open = app.sheetdb.show_dialog;
-    egui::Window::new("瞰维智管 · 云端登录")
+    egui::Window::new("SheetDB 云端同步")
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
+        .resizable(true)
+        .default_width(430.0)
         .show(ctx, |ui| {
             dialog_body(app, ui, ctx);
         });
@@ -1634,109 +1630,91 @@ pub fn show_dialog(app: &mut SheetApp, ctx: &egui::Context) {
 
 fn dialog_brand_header(ui: &mut Ui) {
     ui.horizontal(|ui| {
-        let (seal_rect, _) = ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
-        ui.painter().rect_filled(seal_rect, 8.0, Color32::from_rgb(0x8B, 0x26, 0x20));
-        ui.painter().rect_stroke(
-            seal_rect.shrink(3.0),
-            5.0,
-            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xF5, 0xEB, 0xE0, 150)),
-            egui::StrokeKind::Inside,
-        );
+        let (seal_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
+        ui.painter().rect_filled(seal_rect, 8.0, Color32::from_rgb(0x25, 0x63, 0xEB));
         paint_ink_centered(
             ui.painter(),
             seal_rect,
-            seal_rect.left() + 12.0,
-            "云",
+            seal_rect.left() + 10.0,
+            "S",
             crate::theme::ui_font(19.0),
-            Color32::from_rgb(0xFA, 0xF4, 0xEC),
+            Color32::WHITE,
         );
         ui.add_space(6.0);
         ui.vertical(|ui| {
-            ui.label(RichText::new("瞰维智管").size(19.0).strong());
-            ui.label(RichText::new("P A R K W I S E").size(11.0).color(Color32::from_rgb(0x64, 0x74, 0x8B)));
+            ui.label(RichText::new("SheetDB 云端工作台").size(17.0).strong());
+            ui.label(RichText::new("SpacetimeDB 实时双向同步引擎").size(11.5).color(Color32::from_rgb(0x64, 0x74, 0x8B)));
         });
     });
 }
 
 fn dialog_body(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
-    let field_w = ui.available_width().max(320.0);
+    let field_w = ui.available_width().max(340.0);
     dialog_brand_header(ui);
-    ui.add_space(12.0);
+    ui.add_space(10.0);
 
-    ui.label(RichText::new("公司名称").size(13.0));
-    ui.add_space(2.0);
-    ui.add(
-        egui::TextEdit::singleline(&mut app.sheetdb.config.company)
-            .hint_text("例如 mingde")
-            .desired_width(field_w)
-            .margin(vec2(10.0, 8.0)),
-    );
-    ui.label(RichText::new("开通时发给您的英文名称，与网址里的那一段相同").size(11.0).color(Color32::GRAY));
-    ui.add_space(8.0);
+    egui::Grid::new("sheetdb_connect_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+        ui.label("服务端地址：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.server_url).desired_width(290.0));
+        ui.end_row();
 
-    ui.label(RichText::new("账号").size(13.0));
-    ui.add_space(2.0);
-    ui.add(
-        egui::TextEdit::singleline(&mut app.sheetdb.config.username)
-            .hint_text("手机号或员工账号")
-            .desired_width(field_w)
-            .margin(vec2(10.0, 8.0)),
-    );
-    ui.add_space(8.0);
+        ui.label("认证服务：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.auth_url).desired_width(290.0));
+        ui.end_row();
 
-    ui.label(RichText::new("密码").size(13.0));
-    ui.add_space(2.0);
+        ui.label("数据库名：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.database).desired_width(290.0));
+        ui.end_row();
+
+        ui.label("登录账号：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.username).desired_width(290.0));
+        ui.end_row();
+
+        ui.label("登录密码：");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.sheetdb.config.password)
+                    .password(!app.sheetdb.config.show_password)
+                    .desired_width(236.0),
+            );
+            let eye = if app.sheetdb.config.show_password { "隐藏" } else { "显示" };
+            if ui.button(eye).clicked() {
+                app.sheetdb.config.show_password = !app.sheetdb.config.show_password;
+            }
+        });
+        ui.end_row();
+    });
+
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let pw_w = (field_w - 54.0).max(200.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut app.sheetdb.config.password)
-                .password(!app.sheetdb.config.show_password)
-                .hint_text("请输入登录密码")
-                .desired_width(pw_w)
-                .margin(vec2(10.0, 8.0)),
-        );
-        let eye = if app.sheetdb.config.show_password { "隐藏" } else { "显示" };
-        if ui.add(egui::Button::new(eye).min_size(vec2(46.0, 32.0))).clicked() {
-            app.sheetdb.config.show_password = !app.sheetdb.config.show_password;
+        ui.label(RichText::new("快捷测试账号：").small());
+        for (user, label) in [("admin", "admin(管理员)"), ("zhaoshang", "zhaoshang(招商)"), ("caiwu", "caiwu(财务)")] {
+            if ui.small_button(label).clicked() {
+                app.sheetdb.config.server_url = DEFAULT_SERVER_URL.to_string();
+                app.sheetdb.config.auth_url = DEFAULT_AUTH_URL.to_string();
+                app.sheetdb.config.database = DEFAULT_DATABASE.to_string();
+                app.sheetdb.config.company.clear();
+                app.sheetdb.config.username = user.to_string();
+                app.sheetdb.config.password = "123456".to_string();
+            }
         }
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     ui.checkbox(&mut app.sheetdb.config.auto_login, "记住登录状态（下次自动免登，本地缓存秒开）");
     ui.add_space(8.0);
 
     let busy = app.sheetdb.is_busy();
-    let is_parkwise = app.sheetdb.config.auth_url.trim().is_empty();
-    if is_parkwise {
-        let browser_btn = egui::Button::new(
-            RichText::new(if busy { "等待浏览器授权…" } else { "在浏览器中登录（正式服推荐）" })
-                .size(14.0)
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
-        .corner_radius(6.0);
-        if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 34.0), browser_btn)).inner.clicked() {
-            app.sheetdb.connect_browser_oauth(ctx);
-        }
-        ui.add_space(6.0);
-        let direct_btn = egui::Button::new(RichText::new("账密直连（测试服 / 免验证环境）").size(12.5))
-            .corner_radius(6.0);
-        if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 30.0), direct_btn)).inner.clicked() {
-            app.sheetdb.connect(ctx);
-        }
-    } else {
-        let login_btn = egui::Button::new(
-            RichText::new(if busy { "连接中…" } else { "登录并连接" })
-                .size(14.0)
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
-        .corner_radius(6.0);
-        if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 34.0), login_btn)).inner.clicked() {
-            app.sheetdb.connect(ctx);
-        }
+    let login_btn = egui::Button::new(
+        RichText::new(if busy { "连接中…" } else { "登录并连接" })
+            .size(14.0)
+            .strong()
+            .color(Color32::WHITE),
+    )
+    .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
+    .corner_radius(6.0);
+    if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 34.0), login_btn)).inner.clicked() {
+        app.sheetdb.connect(ctx);
     }
 
     ui.add_space(6.0);
@@ -1747,70 +1725,14 @@ fn dialog_body(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
         if ui.button("退出登录").on_hover_text("断开并清除本机保存的自动登录 Token").clicked() {
             app.sheetdb.logout();
         }
+        if ui.add_enabled(app.sheetdb.is_connected(), egui::Button::new("发布表结构")).clicked() {
+            app.sheetdb.trigger_publish_schema();
+        }
     });
-
-    ui.add_space(6.0);
-    dialog_advanced_section(app, ui);
+    ui.label(RichText::new("约定：# 开头的工作表/列 = 用户自建自由区（不发布）；普通表/列 = 云端受管表").small().color(Color32::GRAY));
 
     ui.separator();
     dialog_status_and_logs(app, ui);
-}
-
-fn dialog_advanced_section(app: &mut SheetApp, ui: &mut Ui) {
-    let env_label = if app.sheetdb.config.server_url.starts_with(PARKWISE_CLOUD_URL) {
-        "云托管正式服"
-    } else if app.sheetdb.config.server_url.starts_with(PARKWISE_STAGING_URL) {
-        "测试服 (yz.furong.org)"
-    } else {
-        "自定义 SheetDB"
-    };
-    egui::CollapsingHeader::new(RichText::new(format!("服务器环境：{env_label}（点击切换）")).size(12.0).color(Color32::GRAY))
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.small_button("云托管正式服").clicked() {
-                    app.sheetdb.config.server_url = PARKWISE_CLOUD_URL.to_string();
-                    app.sheetdb.config.auth_url.clear();
-                    app.sheetdb.config.database = PARKWISE_DEFAULT_DB.to_string();
-                    if app.sheetdb.config.company.is_empty() {
-                        app.sheetdb.config.company = DEFAULT_COMPANY.to_string();
-                    }
-                }
-                if ui.small_button("测试服 (yz.furong.org)").clicked() {
-                    app.sheetdb.config.server_url = PARKWISE_STAGING_URL.to_string();
-                    app.sheetdb.config.auth_url.clear();
-                    app.sheetdb.config.database = PARKWISE_DEFAULT_DB.to_string();
-                    if app.sheetdb.config.company.is_empty() {
-                        app.sheetdb.config.company = DEFAULT_COMPANY.to_string();
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("本地 SheetDB：").small());
-                for (user, label) in [("admin", "admin"), ("zhaoshang", "招商"), ("caiwu", "财务")] {
-                    if ui.small_button(label).clicked() {
-                        app.sheetdb.config.server_url = DEFAULT_SERVER_URL.to_string();
-                        app.sheetdb.config.auth_url = DEFAULT_AUTH_URL.to_string();
-                        app.sheetdb.config.database = DEFAULT_DATABASE.to_string();
-                        app.sheetdb.config.company.clear();
-                        app.sheetdb.config.username = user.to_string();
-                        app.sheetdb.config.password = "123456".to_string();
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("sheetdb_adv_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                ui.label(RichText::new("网关/服务：").small());
-                ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.server_url).desired_width(250.0));
-                ui.end_row();
-                ui.label(RichText::new("认证服务：").small());
-                ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.auth_url).hint_text("ParkWise 请留空").desired_width(250.0));
-                ui.end_row();
-                ui.label(RichText::new("数据库名：").small());
-                ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.database).desired_width(250.0));
-                ui.end_row();
-            });
-        });
 }
 
 fn dialog_status_and_logs(app: &SheetApp, ui: &mut Ui) {

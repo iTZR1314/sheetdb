@@ -175,58 +175,23 @@ impl Spacetime客户端 {
             }
         }
 
-        // ParkWise 生产库精选核心业务视图 → 自动归入 5 大域（只读安全联动，不误改线上库）
-        const PARKWISE_核心视图: &[(&str, &str, &str)] = &[
-            ("资产房源", "厂房宿舍", "my_parks"),
-            ("资产房源", "厂房宿舍", "my_factories"),
-            ("资产房源", "厂房宿舍", "my_factory_floors"),
-            ("资产房源", "厂房宿舍", "my_dormitories"),
-            ("资产房源", "厂房宿舍", "my_dormitory_floors"),
-            ("招商租赁", "合同租户", "my_rental_tenants"),
-            ("招商租赁", "合同租户", "my_tenant_profiles"),
-            ("招商租赁", "合同租户", "my_deposit_entries"),
-            ("招商租赁", "合同租户", "my_contract_change_requests"),
-            ("财务账单", "收支账单", "my_finances"),
-            ("财务账单", "收支账单", "my_amount_bills"),
-            ("财务账单", "收支账单", "my_ele_bills"),
-            ("财务账单", "收支账单", "my_water_bills"),
-            ("财务账单", "收支账单", "my_service_bills"),
-            ("物业维保", "报修巡检", "my_repair_orders"),
-            ("人事薪资", "考勤发薪", "my_employees"),
-            ("人事薪资", "考勤发薪", "my_attendances"),
-            ("人事薪资", "考勤发薪", "my_payroll_lines"),
-        ];
-
-        let mut 表列表: Vec<表定义> = PARKWISE_核心视图
-            .iter()
-            .filter_map(|(域, 区, 视图名)| {
-                let 列列表 = 视图映射.get(*视图名)?.clone();
+        // 通用发现外部原生 SpacetimeDB 视图（只读联动，不绑定任何特定业务）
+        let mut 视图名列表: Vec<String> = 视图映射.keys().cloned().collect();
+        视图名列表.sort();
+        let 表列表: Vec<表定义> = 视图名列表
+            .into_iter()
+            .take(20)
+            .filter_map(|视图名| {
+                let 列列表 = 视图映射.remove(&视图名)?;
                 Some(表定义 {
-                    域: Some((*域).to_string()),
-                    区: Some((*区).to_string()),
-                    表名: (*视图名).to_string(),
+                    域: Some("原生视图".to_string()),
+                    区: Some(self.库名.clone()),
+                    表名: 视图名,
                     列列表,
                     规则列表: Vec::new(),
                 })
             })
             .collect();
-
-        // 若不是 ParkWise（未命中上述视图），则通用接管前 20 个 my_* 视图或公开表
-        if 表列表.is_empty() {
-            let mut 视图名列表: Vec<String> = 视图映射.keys().cloned().collect();
-            视图名列表.sort();
-            for 视图名 in 视图名列表.into_iter().take(20) {
-                if let Some(列列表) = 视图映射.remove(&视图名) {
-                    表列表.push(表定义 {
-                        域: Some("原生视图".to_string()),
-                        区: Some(self.库名.clone()),
-                        表名: 视图名,
-                        列列表,
-                        规则列表: Vec::new(),
-                    });
-                }
-            }
-        }
 
         if 表列表.is_empty() {
             bail!("目标 SpacetimeDB 库 `{}` 中未发现可订阅的视图或受管表", self.库名);
@@ -1180,15 +1145,66 @@ pub fn 百分号编码(原文: &str) -> String {
         .collect()
 }
 
-/// 将 JSON 单元格值格式化为表格显示文本。
+/// 将 SpacetimeDB SATS-JSON 单元格值解码为可读文本（自动解包 `Option` 与 `Timestamp`）。
 pub fn json值转单元格文本(值: &Value) -> String {
     match 值 {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
-        其他 => 其他.to_string(),
+        Value::Array(arr) => {
+            if arr.len() == 2 {
+                if let Some(tag) = arr[0].as_u64() {
+                    if tag == 1 && arr[1].as_array().is_some_and(Vec::is_empty) {
+                        return String::new();
+                    }
+                    if tag == 0 {
+                        return json值转单元格文本(&arr[1]);
+                    }
+                }
+            }
+            if arr.len() == 1 {
+                if let Some(微秒) = arr[0].as_i64() {
+                    if (1_000_000_000_000_000..=4_102_444_800_000_000).contains(&微秒) {
+                        return 格式化北京时间(微秒);
+                    }
+                }
+            }
+            值.to_string()
+        }
+        Value::Object(obj) => {
+            if let Some(v) = obj.get("some") {
+                return json值转单元格文本(v);
+            }
+            if obj.len() == 1 && obj.contains_key("none") {
+                return String::new();
+            }
+            if let Some(微秒) = obj.get("__timestamp_micros_since_unix_epoch__").and_then(Value::as_i64) {
+                return 格式化北京时间(微秒);
+            }
+            值.to_string()
+        }
     }
+}
+
+fn 格式化北京时间(微秒: i64) -> String {
+    let 总秒 = 微秒.div_euclid(1_000_000) + 8 * 3600;
+    let 天数 = 总秒.div_euclid(86_400);
+    let 日内秒 = 总秒.rem_euclid(86_400);
+    let 时 = 日内秒 / 3600;
+    let 分 = (日内秒 % 3600) / 60;
+    let 秒 = 日内秒 % 60;
+    let z = 天数 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let 年 = if m <= 2 { y + 1 } else { y };
+    format!("{年:04}-{m:02}-{d:02} {时:02}:{分:02}:{秒:02}")
 }
 
 #[cfg(test)]
