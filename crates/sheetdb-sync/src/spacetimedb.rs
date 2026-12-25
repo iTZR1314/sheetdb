@@ -175,26 +175,17 @@ impl Spacetime客户端 {
             }
         }
 
-        // ParkWise 生产库精选核心业务视图 → 自动归入 5 大域（只读安全联动，不误改线上库）
+        // parkwise-finance 分支精选：仅聚焦 ParkWise 财务流水及相关关联表（2 大域 9 张表，只读安全联动）
         const PARKWISE_核心视图: &[(&str, &str, &str)] = &[
-            ("资产房源", "厂房宿舍", "my_parks"),
-            ("资产房源", "厂房宿舍", "my_factories"),
-            ("资产房源", "厂房宿舍", "my_factory_floors"),
-            ("资产房源", "厂房宿舍", "my_dormitories"),
-            ("资产房源", "厂房宿舍", "my_dormitory_floors"),
-            ("招商租赁", "合同租户", "my_rental_tenants"),
-            ("招商租赁", "合同租户", "my_tenant_profiles"),
-            ("招商租赁", "合同租户", "my_deposit_entries"),
-            ("招商租赁", "合同租户", "my_contract_change_requests"),
-            ("财务账单", "收支账单", "my_finances"),
-            ("财务账单", "收支账单", "my_amount_bills"),
-            ("财务账单", "收支账单", "my_ele_bills"),
-            ("财务账单", "收支账单", "my_water_bills"),
-            ("财务账单", "收支账单", "my_service_bills"),
-            ("物业维保", "报修巡检", "my_repair_orders"),
-            ("人事薪资", "考勤发薪", "my_employees"),
-            ("人事薪资", "考勤发薪", "my_attendances"),
-            ("人事薪资", "考勤发薪", "my_payroll_lines"),
+            ("财务流水", "流水与账单", "my_finances"),
+            ("财务流水", "流水与账单", "my_amount_bills"),
+            ("财务流水", "流水与账单", "my_ele_bills"),
+            ("财务流水", "流水与账单", "my_water_bills"),
+            ("财务流水", "流水与账单", "my_service_bills"),
+            ("财务流水", "流水与账单", "my_deposit_entries"),
+            ("关联基础", "合同与园区", "my_rental_tenants"),
+            ("关联基础", "合同与园区", "my_tenant_profiles"),
+            ("关联基础", "合同与园区", "my_parks"),
         ];
 
         let mut 表列表: Vec<表定义> = PARKWISE_核心视图
@@ -1180,20 +1171,146 @@ pub fn 百分号编码(原文: &str) -> String {
         .collect()
 }
 
-/// 将 JSON 单元格值格式化为表格显示文本。
+/// 将 SpacetimeDB SATS-JSON 单元格值解码为可读文本：
+/// - `Option::None` (`[1, []]`) → 空串
+/// - `Option::Some(v)` (`[0, v]`) → 递归解包 `v`
+/// - `Timestamp` (`[微秒时间戳]`) → 北京时间 `YYYY-MM-DD HH:MM:SS`
 pub fn json值转单元格文本(值: &Value) -> String {
     match 值 {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
-        其他 => 其他.to_string(),
+        Value::Array(arr) => {
+            // SATS Option<T>: [1, []] = None, [0, inner] = Some(inner)
+            if arr.len() == 2 {
+                if let Some(tag) = arr[0].as_u64() {
+                    if tag == 1 && arr[1].as_array().is_some_and(Vec::is_empty) {
+                        return String::new();
+                    }
+                    if tag == 0 {
+                        return json值转单元格文本(&arr[1]);
+                    }
+                }
+            }
+            // SATS Timestamp: [micros_since_epoch]（2001 ~ 2100 年区间）
+            if arr.len() == 1 {
+                if let Some(微秒) = arr[0].as_i64() {
+                    if (1_000_000_000_000_000..=4_102_444_800_000_000).contains(&微秒) {
+                        return 格式化北京时间(微秒);
+                    }
+                }
+            }
+            值.to_string()
+        }
+        Value::Object(obj) => {
+            if let Some(v) = obj.get("some") {
+                return json值转单元格文本(v);
+            }
+            if obj.len() == 1 && obj.contains_key("none") {
+                return String::new();
+            }
+            if let Some(微秒) = obj.get("__timestamp_micros_since_unix_epoch__").and_then(Value::as_i64) {
+                return 格式化北京时间(微秒);
+            }
+            值.to_string()
+        }
     }
+}
+
+/// 结合列名约定对 ParkWise 定点数进行无损换算（分→元、百分之一度/吨→原值、1e8 单价→原值），
+/// 保持纯数值文本，财务可直接在表内写 `SUM` / `SUMIFS` 对账。
+pub fn 按列名格式化单元格文本(列名: &str, 值: &Value) -> String {
+    // 先剥离 Option 包装
+    let 内部 = 解包选项值(值);
+    let Some(实际值) = 内部 else {
+        return String::new();
+    };
+    if let Some(整数) = 实际值.as_i64() {
+        if 列名.ends_with("_cents") || 列名.ends_with("_centi") {
+            return 格式化定点小数(整数, 100, 2);
+        }
+        if 列名.ends_with("_scaled") {
+            return 格式化定点小数(整数, 100_000_000, 8);
+        }
+        if 列名.ends_with("_basis_points") {
+            return 格式化定点小数(整数, 10_000, 4);
+        }
+    }
+    json值转单元格文本(实际值)
+}
+
+fn 解包选项值(值: &Value) -> Option<&Value> {
+    match 值 {
+        Value::Null => None,
+        Value::Array(arr) if arr.len() == 2 => match arr[0].as_u64() {
+            Some(1) if arr[1].as_array().is_some_and(Vec::is_empty) => None,
+            Some(0) => 解包选项值(&arr[1]),
+            _ => Some(值),
+        },
+        Value::Object(obj) => {
+            if let Some(v) = obj.get("some") {
+                解包选项值(v)
+            } else if obj.len() == 1 && obj.contains_key("none") {
+                None
+            } else {
+                Some(值)
+            }
+        }
+        其他 => Some(其他),
+    }
+}
+
+fn 格式化定点小数(原值: i64, 倍率: i64, 精度位: usize) -> String {
+    let 负号 = if 原值 < 0 { "-" } else { "" };
+    let 绝对 = 原值.unsigned_abs();
+    let 除数 = 倍率 as u64;
+    let 整数部 = 绝对 / 除数;
+    let 小数部 = 绝对 % 除数;
+    if 小数部 == 0 {
+        return format!("{负号}{整数部}");
+    }
+    let 小数串 = format!("{小数部:0精度位$}");
+    let 裁剪 = 小数串.trim_end_matches('0');
+    format!("{负号}{整数部}.{裁剪}")
+}
+
+/// 将 Unix 微秒时间戳转换为北京时间（UTC+8）`YYYY-MM-DD HH:MM:SS`（Howard Hinnant 公历算法，零外部依赖）。
+fn 格式化北京时间(微秒: i64) -> String {
+    let 总秒 = 微秒.div_euclid(1_000_000) + 8 * 3600;
+    let 天数 = 总秒.div_euclid(86_400);
+    let 日内秒 = 总秒.rem_euclid(86_400);
+    let 时 = 日内秒 / 3600;
+    let 分 = (日内秒 % 3600) / 60;
+    let 秒 = 日内秒 % 60;
+
+    let z = 天数 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let 年 = if m <= 2 { y + 1 } else { y };
+    format!("{年:04}-{m:02}-{d:02} {时:02}:{分:02}:{秒:02}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sats_json智能解码与财务定点数换算正确() {
+        assert_eq!(json值转单元格文本(&serde_json::json!([1, []])), "");
+        assert_eq!(json值转单元格文本(&serde_json::json!([0, "factory"])), "factory");
+        assert_eq!(json值转单元格文本(&serde_json::json!([1_700_000_000_000_000_i64])), "2023-11-15 06:13:20");
+        assert_eq!(按列名格式化单元格文本("amount_cents", &serde_json::json!(4400)), "44");
+        assert_eq!(按列名格式化单元格文本("amount_cents", &serde_json::json!(-1235)), "-12.35");
+        assert_eq!(按列名格式化单元格文本("unit_price_scaled", &serde_json::json!(500_000_000_i64)), "5");
+        assert_eq!(按列名格式化单元格文本("unit_price_scaled", &serde_json::json!(65_000_000_i64)), "0.65");
+    }
 
     #[test]
     fn pkce_sha256与base64url符合标准向量() {
@@ -1226,9 +1343,9 @@ mod tests {
     fn 实测拉取_parkwise_生产库原生架构与wss握手() {
         let 客户端 = Spacetime客户端::新建("https://yz.furong.org", "yizu-server-yz18m", None);
         let 架构 = 客户端.拉取服务端架构().expect("拉取 ParkWise 生产库原生架构失败");
-        assert_eq!(架构.表列表.len(), 18, "应自动发现全部 18 张 ParkWise 核心业务视图");
-        assert!(架构.表列表.iter().any(|t| t.表名 == "my_parks" && t.域.as_deref() == Some("资产房源")));
-        assert!(架构.表列表.iter().any(|t| t.表名 == "my_amount_bills" && t.域.as_deref() == Some("财务账单")));
+        assert_eq!(架构.表列表.len(), 9, "parkwise-finance 分支应聚焦 9 张财务及相关核心视图");
+        assert!(架构.表列表.iter().any(|t| t.表名 == "my_finances" && t.域.as_deref() == Some("财务流水")));
+        assert!(架构.表列表.iter().any(|t| t.表名 == "my_amount_bills" && t.域.as_deref() == Some("财务流水")));
         let (_id, token) = 申请匿名身份("https://yz.furong.org").expect("申请匿名身份失败");
         let mut ws = crate::ws::Spacetime订阅流::连接并订阅(
             "https://yz.furong.org",

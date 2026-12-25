@@ -12,7 +12,7 @@ use sheetdb_ir::{
 };
 
 use crate::gridcraft::{GridCraft客户端, 列索引转字母};
-use crate::spacetimedb::{Spacetime客户端, json值转单元格文本, 用户权限快照};
+use crate::spacetimedb::{Spacetime客户端, 按列名格式化单元格文本, 用户权限快照};
 use crate::ws::订阅推送消息;
 use crate::绑定表状态;
 
@@ -636,7 +636,7 @@ impl 同步桥 {
                             列位置映射
                                 .get(列.列名.as_str())
                                 .and_then(|&位置| 行.get(位置))
-                                .map(json值转单元格文本)
+                                .map(|值| 按列名格式化单元格文本(&列.列名, 值))
                                 .unwrap_or_default()
                         })
                         .collect()
@@ -1319,13 +1319,13 @@ fn 对齐推送行(表: &表定义, 原始行: &Value) -> Vec<String> {
         Value::Object(映射) => 表
             .列列表
             .iter()
-            .map(|列| 映射.get(&列.列名).map(json值转单元格文本).unwrap_or_default())
+            .map(|列| 映射.get(&列.列名).map(|值| 按列名格式化单元格文本(&列.列名, 值)).unwrap_or_default())
             .collect(),
         Value::Array(数组) => 表
             .列列表
             .iter()
             .enumerate()
-            .map(|(i, _)| 数组.get(i).map(json值转单元格文本).unwrap_or_default())
+            .map(|(i, 列)| 数组.get(i).map(|值| 按列名格式化单元格文本(&列.列名, 值)).unwrap_or_default())
             .collect(),
         _ => vec![String::new(); 表.列列表.len()],
     }
