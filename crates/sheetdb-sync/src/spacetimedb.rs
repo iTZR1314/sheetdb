@@ -368,6 +368,17 @@ pub fn 登录ParkWise网关(
     let (状态码, 响应头, 响应体) = 解析Http响应含头(&响应字节)?;
 
     if !(200..300).contains(&状态码) {
+        if let Ok(json) = serde_json::from_str::<Value>(&响应体) {
+            if let Some(msg) = json
+                .get("message")
+                .or_else(|| json.get("error_description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                bail!("{msg}");
+            }
+        }
         match 状态码 {
             401 | 403 => bail!("公司名称、账号或密码不正确，或账号已停用"),
             404 => bail!("公司名称「{公司}」不存在或登录入口不可用"),
@@ -443,6 +454,312 @@ pub fn 登录ParkWise网关(
         账号: 账号.trim().to_string(),
         token,
     })
+}
+
+/// 探测多租户共享引擎库名：优先检查 `pw-{slug}`，若不存在则回退默认 `yizu-server-yz18m`。
+pub fn 探测租户库名(租户服务地址: &str, 公司标识: &str) -> String {
+    let 候选库 = format!("pw-{公司标识}");
+    let 客户端 = Spacetime客户端::新建(租户服务地址, &候选库, None);
+    let 路径 = format!("/v1/database/{}/schema?version=9", 百分号编码(&候选库));
+    if let Ok((200, _)) = 客户端.发送请求("GET", &路径, None, "") {
+        return 候选库;
+    }
+    "yizu-server-yz18m".to_string()
+}
+
+/// 通过系统浏览器走 ParkWise 官方 OAuth 2.0 + PKCE (`S256`) 授权流程（RFC 8252 本机回环回调）：
+/// 用户在系统浏览器中完成官方 Turnstile 人机验证与登录，成功后自动回跳本机并换取长期令牌。
+pub fn 浏览器OAuth登录ParkWise(
+    网关地址: &str,
+    预填公司: &str,
+    停止标记: &std::sync::atomic::AtomicBool,
+) -> Result<ParkWise网关会话> {
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let 网关根 = 网关地址.trim().trim_end_matches('/');
+    let 监听器 = TcpListener::bind("127.0.0.1:0").context("无法启动本机 OAuth 回调监听端口")?;
+    let 端口 = 监听器.local_addr()?.port();
+    监听器.set_nonblocking(true)?;
+
+    let 回调地址 = format!("http://127.0.0.1:{端口}/callback");
+    let 验证串 = 生成随机串(48);
+    let 状态串 = 生成随机串(24);
+    let 挑战码 = base64url无填充(&计算sha256(验证串.as_bytes()));
+
+    let mut 授权链接 = format!(
+        "{网关根}/gw/oauth/authorize?redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+        百分号编码(&回调地址),
+        百分号编码(&状态串),
+        百分号编码(&挑战码),
+    );
+    let 公司 = 预填公司.trim().to_ascii_lowercase();
+    if !公司.is_empty() {
+        授权链接.push_str(&format!("&company={}", 百分号编码(&公司)));
+    }
+
+    打开系统浏览器(&授权链接)?;
+
+    // 等待浏览器授权回跳（最多 3 分钟，支持用户随时点「断开」取消）
+    let 截止 = Instant::now() + Duration::from_secs(180);
+    let 授权码 = loop {
+        if 停止标记.load(Ordering::SeqCst) {
+            bail!("已取消浏览器登录");
+        }
+        if Instant::now() > 截止 {
+            bail!("等待浏览器登录超时（3 分钟），请重试");
+        }
+        match 监听器.accept() {
+            Ok((mut 套接字, _)) => {
+                let _ = 套接字.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut 缓冲 = [0_u8; 4096];
+                let n = 套接字.read(&mut 缓冲).unwrap_or(0);
+                let 请求行 = std::str::from_utf8(&缓冲[..n])
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let 路径 = 请求行.split_whitespace().nth(1).unwrap_or("");
+                if !路径.starts_with("/callback") {
+                    let _ = 套接字.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let 参数表 = 解析查询参数(路径);
+                let 返回状态 = 参数表.get("state").map(String::as_str).unwrap_or("");
+                let 返回码 = 参数表.get("code").cloned().unwrap_or_default();
+                let (成功, 提示Html) = if 返回状态 == 状态串 && !返回码.is_empty() {
+                    (
+                        true,
+                        "<!doctype html><meta charset=\"utf-8\"><title>授权成功</title>\
+                         <body style=\"font-family:-apple-system,sans-serif;text-align:center;padding:80px 20px;color:#1e293b\">\
+                         <h2 style=\"color:#16a34a\">✓ 登录授权成功</h2>\
+                         <p>已将登录凭据安全回传至桌面表格客户端，现在可以关闭此标签页。</p></body>",
+                    )
+                } else {
+                    (
+                        false,
+                        "<!doctype html><meta charset=\"utf-8\"><title>授权失败</title>\
+                         <body style=\"font-family:-apple-system,sans-serif;text-align:center;padding:80px 20px;color:#1e293b\">\
+                         <h2 style=\"color:#dc2626\">授权校验失败</h2>\
+                         <p>请返回桌面端重新发起登录。</p></body>",
+                    )
+                };
+                let 响应 = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{提示Html}",
+                    提示Html.len()
+                );
+                let _ = 套接字.write_all(响应.as_bytes());
+                let _ = 套接字.flush();
+                if 成功 {
+                    break 返回码;
+                }
+                bail!("浏览器 OAuth 回调校验失败（state 不匹配或缺少 code）");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => bail!("监听本机 OAuth 回调失败：{e}"),
+        }
+    };
+
+    // 换取访问令牌：POST /gw/oauth/token
+    let (mut 流, 主机头) = 连接地址(网关根)?;
+    let 请求体 = serde_json::json!({
+        "grant_type": "authorization_code",
+        "code": 授权码,
+        "redirect_uri": 回调地址,
+        "code_verifier": 验证串,
+    })
+    .to_string();
+    let 报文 = format!(
+        "POST /gw/oauth/token HTTP/1.1\r\nHost: {主机头}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{请求体}",
+        请求体.len()
+    );
+    流.write_all(报文.as_bytes())?;
+    流.flush()?;
+    let mut 响应字节 = Vec::new();
+    流.read_to_end(&mut 响应字节)?;
+    let (状态码, 响应体) = 解析Http响应(&响应字节)?;
+    let 数据: Value = serde_json::from_str(&响应体)
+        .with_context(|| format!("OAuth 换票返回非法 JSON（HTTP {状态码}）：{响应体}"))?;
+    if !(200..300).contains(&状态码) {
+        let 原因 = 数据
+            .get("error_description")
+            .or_else(|| 数据.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("OAuth 换票失败");
+        bail!("{原因}");
+    }
+
+    let 复合令牌 = 数据
+        .get("access_token")
+        .and_then(Value::as_str)
+        .context("OAuth 响应缺少 access_token")?;
+    let (租户标识, 内部令牌) = 复合令牌
+        .split_once('.')
+        .context("OAuth 复合令牌格式异常（缺少租户前缀）")?;
+    let 公司名称 = 数据
+        .get("company_name")
+        .or_else(|| 数据.get("tenant_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(租户标识)
+        .to_string();
+
+    let 租户服务地址 = format!("{网关根}/{租户标识}");
+    let 库名 = 探测租户库名(&租户服务地址, 租户标识);
+
+    Ok(ParkWise网关会话 {
+        服务地址: 租户服务地址,
+        库名,
+        公司标识: 租户标识.to_string(),
+        公司名称,
+        账号: 租户标识.to_string(),
+        token: 内部令牌.to_string(),
+    })
+}
+
+fn 打开系统浏览器(链接: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(链接);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(链接);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", 链接]);
+        c
+    };
+    cmd.spawn().context("无法唤起系统浏览器完成登录")?;
+    Ok(())
+}
+
+fn 解析查询参数(路径: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some((_, 查询)) = 路径.split_once('?') else {
+        return map;
+    };
+    for 片段 in 查询.split('&') {
+        if let Some((k, v)) = 片段.split_once('=') {
+            map.insert(百分号解码(k), 百分号解码(v));
+        }
+    }
+    map
+}
+
+fn 百分号解码(输入: &str) -> String {
+    let 字节 = 输入.as_bytes();
+    let mut 输出 = Vec::with_capacity(字节.len());
+    let mut i = 0;
+    while i < 字节.len() {
+        if 字节[i] == b'%' && i + 2 < 字节.len() {
+            if let Ok(hex) = std::str::from_utf8(&字节[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    输出.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        输出.push(if 字节[i] == b'+' { b' ' } else { 字节[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&输出).into_owned()
+}
+
+fn 生成随机串(长度: usize) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const 字符表: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut 种子 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        ^ ((std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    // 叠加地址熵，确保多次调用高度分散
+    种子 ^= (&种子 as *const u64 as usize) as u64;
+    (0..长度)
+        .map(|_| {
+            种子 = 种子.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = 种子;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            字符表[(z as usize) % 字符表.len()] as char
+        })
+        .collect()
+}
+
+fn base64url无填充(数据: &[u8]) -> String {
+    crate::sdb::base64编码(数据)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+/// 纯 Rust RFC 6234 SHA-256（供 PKCE S256 质询计算，零额外依赖）。
+fn 计算sha256(数据: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut 缓冲 = 数据.to_vec();
+    let 位长 = (数据.len() as u64) * 8;
+    缓冲.push(0x80);
+    while (缓冲.len() % 64) != 56 {
+        缓冲.push(0);
+    }
+    缓冲.extend_from_slice(&位长.to_be_bytes());
+    for 块 in 缓冲.chunks_exact(64) {
+        let mut w = [0_u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([块[i * 4], 块[i * 4 + 1], 块[i * 4 + 2], 块[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut 摘要 = [0_u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        摘要[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    摘要
 }
 
 fn 解码分块正文(mut 剩余: &[u8]) -> Result<Vec<u8>> {
@@ -877,6 +1194,14 @@ pub fn json值转单元格文本(值: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pkce_sha256与base64url符合标准向量() {
+        // RFC 7636 Appendix B 标准测试向量
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = base64url无填充(&计算sha256(verifier.as_bytes()));
+        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
 
     #[test]
     fn 中文事务名百分号编码正确() {

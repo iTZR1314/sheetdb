@@ -18,9 +18,9 @@ use sheetdb_ir::{列定义, 列模式, 列类型, 列角色, 分析架构, 架�
 use sheetdb_sync::{
     GridCraft客户端, SDB格式版本, Spacetime客户端, Spacetime订阅流, 写入工作台文件, 保存库缓存,
     保存登录会话, 加载库缓存, 加载登录会话, 同步事件, 同步桥, 工作台文件, 权限策略行, 本地库缓存,
-    本地登录会话, 清除登录会话, 申请匿名身份, 用户成员行, 用户权限快照, 注册账号到认证服务, 登录ParkWise网关,
-    登录会话, 登录认证服务, 编码工作簿文件, 表格传输通道, 解包工作簿到临时路径, 读取工作台文件,
-    默认工作台路径,
+    本地登录会话, 清除登录会话, 浏览器OAuth登录ParkWise, 申请匿名身份, 用户成员行, 用户权限快照,
+    注册账号到认证服务, 登录ParkWise网关, 登录会话, 登录认证服务, 编码工作簿文件, 表格传输通道,
+    解包工作簿到临时路径, 读取工作台文件, 默认工作台路径,
 };
 
 use crate::SheetApp;
@@ -266,7 +266,11 @@ impl SheetDbUi {
     }
 
     pub fn connect(&mut self, ctx: &egui::Context) {
-        self.connect_internal(ctx, None);
+        self.connect_internal(ctx, None, false);
+    }
+
+    pub fn connect_browser_oauth(&mut self, ctx: &egui::Context) {
+        self.connect_internal(ctx, None, true);
     }
 
     pub fn connect_with_saved(&mut self, ctx: &egui::Context, saved: 本地登录会话) {
@@ -276,7 +280,7 @@ impl SheetDbUi {
         self.config.company = saved.company.clone();
         self.config.username = saved.username.clone();
         self.config.auto_login = saved.auto_login;
-        self.connect_internal(ctx, Some(saved));
+        self.connect_internal(ctx, Some(saved), false);
     }
 
     pub fn queue_open_sdb(&mut self, path: PathBuf) {
@@ -308,11 +312,11 @@ impl SheetDbUi {
             };
             self.push_log(format!("已载入模板（{hint}），请输入您的账号密码登录"));
         } else {
-            self.connect_internal(ctx, Some(sdb.connection));
+            self.connect_internal(ctx, Some(sdb.connection), false);
         }
     }
 
-    fn connect_internal(&mut self, ctx: &egui::Context, saved: Option<本地登录会话>) {
+    fn connect_internal(&mut self, ctx: &egui::Context, saved: Option<本地登录会话>, browser_oauth: bool) {
         self.disconnect();
         let server_url = self.config.server_url.trim().to_string();
         let auth_url = self.config.auth_url.trim().to_string();
@@ -321,7 +325,7 @@ impl SheetDbUi {
         let username = self.config.username.trim().to_string();
         let password = self.config.password.clone();
         let auto_login = self.config.auto_login;
-        if server_url.is_empty() || (database.is_empty() && company.is_empty()) {
+        if server_url.is_empty() || (!browser_oauth && database.is_empty() && company.is_empty()) {
             self.status = SheetDbStatus::Error("服务端地址与公司名称不能为空".to_string());
             return;
         }
@@ -342,7 +346,11 @@ impl SheetDbUi {
 
         self.status = SheetDbStatus::Connecting;
         let label = if company.is_empty() { database.clone() } else { company.clone() };
-        self.push_log(format!("正在以账号「{username}」登录 {label}…"));
+        if browser_oauth {
+            self.push_log("已打开系统浏览器，请在浏览器中完成人机验证与登录授权…".to_string());
+        } else {
+            self.push_log(format!("正在以账号「{username}」登录 {label}…"));
+        }
 
         let sdb_path = self.sdb_path.clone().or_else(|| 默认工作台路径(&label));
         self.sdb_path = sdb_path.clone();
@@ -355,6 +363,7 @@ impl SheetDbUi {
                 company,
                 username,
                 password,
+                browser_oauth,
                 auto_login,
                 saved_session: saved,
                 sdb_path,
@@ -473,6 +482,7 @@ struct WorkerConfig {
     company: String,
     username: String,
     password: String,
+    browser_oauth: bool,
     auto_login: bool,
     saved_session: Option<本地登录会话>,
     sdb_path: Option<PathBuf>,
@@ -487,7 +497,7 @@ struct WorkerFlags {
     publish_schema: Arc<AtomicBool>,
 }
 
-fn resolve_session(cfg: &mut WorkerConfig) -> anyhow::Result<Option<登录会话>> {
+fn resolve_session(cfg: &mut WorkerConfig, stop: &AtomicBool) -> anyhow::Result<Option<登录会话>> {
     if let Some(ref saved) = cfg.saved_session {
         return Ok(Some(登录会话 {
             账号: saved.username.clone(),
@@ -496,6 +506,34 @@ fn resolve_session(cfg: &mut WorkerConfig) -> anyhow::Result<Option<登录会话
             identity: saved.identity.clone(),
             token: saved.token.clone(),
         }));
+    }
+    if cfg.browser_oauth {
+        let gw = 浏览器OAuth登录ParkWise(&cfg.server_url, &cfg.company, stop)?;
+        cfg.server_url = gw.服务地址;
+        cfg.database = gw.库名;
+        cfg.company = gw.公司标识.clone();
+        let sess = 登录会话 {
+            账号: gw.账号,
+            姓名: gw.公司名称,
+            部门: gw.公司标识,
+            identity: String::new(),
+            token: gw.token,
+        };
+        if cfg.auto_login {
+            let _ = 保存登录会话(&本地登录会话 {
+                server_url: cfg.server_url.clone(),
+                auth_url: String::new(),
+                database: cfg.database.clone(),
+                company: cfg.company.clone(),
+                username: sess.账号.clone(),
+                name: sess.姓名.clone(),
+                dept: sess.部门.clone(),
+                identity: sess.identity.clone(),
+                token: sess.token.clone(),
+                auto_login: true,
+            });
+        }
+        return Ok(Some(sess));
     }
     if !cfg.username.is_empty() {
         let sess = if !cfg.auth_url.is_empty() {
@@ -552,7 +590,7 @@ fn run_worker(
     event_tx: Sender<WorkerEvent>,
     ctx: egui::Context,
 ) {
-    let session = match resolve_session(&mut cfg) {
+    let session = match resolve_session(&mut cfg, &flags.stop) {
         Ok(s) => s,
         Err(err) => {
             send_event(&event_tx, &ctx, WorkerEvent::Error(format!("登录失败：{err:#}")));
@@ -1663,12 +1701,37 @@ fn dialog_body(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
     ui.add_space(8.0);
 
     let busy = app.sheetdb.is_busy();
-    let login_btn = egui::Button::new(RichText::new(if busy { "连接中…" } else { "登录并连接" }).size(14.0).strong().color(Color32::WHITE))
+    let is_parkwise = app.sheetdb.config.auth_url.trim().is_empty();
+    if is_parkwise {
+        let browser_btn = egui::Button::new(
+            RichText::new(if busy { "等待浏览器授权…" } else { "在浏览器中登录（正式服推荐）" })
+                .size(14.0)
+                .strong()
+                .color(Color32::WHITE),
+        )
         .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
-        .corner_radius(6.0)
-        .min_size(vec2(field_w, 34.0));
-    if ui.add_enabled(!busy, login_btn).clicked() {
-        app.sheetdb.connect(ctx);
+        .corner_radius(6.0);
+        if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 34.0), browser_btn)).inner.clicked() {
+            app.sheetdb.connect_browser_oauth(ctx);
+        }
+        ui.add_space(6.0);
+        let direct_btn = egui::Button::new(RichText::new("账密直连（测试服 / 免验证环境）").size(12.5))
+            .corner_radius(6.0);
+        if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 30.0), direct_btn)).inner.clicked() {
+            app.sheetdb.connect(ctx);
+        }
+    } else {
+        let login_btn = egui::Button::new(
+            RichText::new(if busy { "连接中…" } else { "登录并连接" })
+                .size(14.0)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
+        .corner_radius(6.0);
+        if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(field_w, 34.0), login_btn)).inner.clicked() {
+            app.sheetdb.connect(ctx);
+        }
     }
 
     ui.add_space(6.0);
