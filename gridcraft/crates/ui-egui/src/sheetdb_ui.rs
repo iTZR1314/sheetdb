@@ -121,6 +121,7 @@ pub struct SheetDbUi {
     pub active_zone: Option<(String, String)>,
     pub current_user: Option<用户权限快照>,
     pub sdb_path: Option<PathBuf>,
+    pending_open_sdb: Option<PathBuf>,
     pub admin: AdminUiState,
     pub logs: Vec<String>,
     auto_login_checked: bool,
@@ -147,6 +148,7 @@ impl Default for SheetDbUi {
             active_zone: None,
             current_user: None,
             sdb_path: None,
+            pending_open_sdb: None,
             admin: AdminUiState::default(),
             logs: Vec::new(),
             auto_login_checked: false,
@@ -233,6 +235,10 @@ impl SheetDbUi {
         self.config.username = saved.username.clone();
         self.config.auto_login = saved.auto_login;
         self.connect_internal(ctx, Some(saved));
+    }
+
+    pub fn queue_open_sdb(&mut self, path: PathBuf) {
+        self.pending_open_sdb = Some(path);
     }
 
     pub fn open_sdb_file(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -970,8 +976,12 @@ fn emit_sync_events(tx: &Sender<WorkerEvent>, ctx: &egui::Context, events: &[同
     }
 }
 
-/// Per-frame tick called from `SheetApp::logic`: triggers auto-login once and drains worker commands.
+/// Per-frame tick called from `SheetApp::logic`: handles Finder-opened `.sdb` files, triggers auto-login once, and drains worker commands.
 pub fn tick(app: &mut SheetApp, ctx: &egui::Context) {
+    if let Some(path) = app.sheetdb.pending_open_sdb.take() {
+        app.sheetdb.auto_login_checked = true;
+        app.sheetdb.open_sdb_file(ctx, path);
+    }
     if !app.sheetdb.auto_login_checked {
         app.sheetdb.auto_login_checked = true;
         if let Some(saved) = 加载登录会话().filter(|s| s.auto_login && !s.token.is_empty()) {
