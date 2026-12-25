@@ -533,6 +533,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sheetdb-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sheetdb-cli"
 version = "0.1.0"
 dependencies = [

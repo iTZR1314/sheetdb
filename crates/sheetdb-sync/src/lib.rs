@@ -3,8 +3,11 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 pub mod bridge;
+pub mod cache;
 pub mod gridcraft;
+pub mod sdb;
 pub mod spacetimedb;
+pub mod ws;
 
 use std::collections::HashMap;
 
@@ -14,8 +17,19 @@ pub use bridge::{
     从表头与公式构建新表, 从表头与公式演进单表, 从表头演进单表, 同步事件, 同步桥, 构造写入参数,
     是用户自建自由表, 规范化第二行公式,
 };
+pub use cache::{
+    保存库缓存, 保存登录会话, 加载库缓存, 加载登录会话, 本地库缓存, 本地登录会话, 清除登录会话,
+};
 pub use gridcraft::{GridCraft客户端, 列索引转字母, 表格传输通道, 解析控制令牌};
-pub use spacetimedb::{Spacetime客户端, json值转单元格文本, 百分号编码, 表快照};
+pub use sdb::{
+    SDB格式版本, 写入工作台文件, 工作台文件, 编码工作簿文件, 解包工作簿到临时路径, 读取工作台文件,
+    默认工作台路径,
+};
+pub use spacetimedb::{
+    Spacetime客户端, json值转单元格文本, 权限策略行, 权限策略项, 权限路径匹配, 用户成员行,
+    用户权限快照, 注册账号到认证服务, 登录会话, 登录认证服务, 百分号编码, 表快照,
+};
+pub use ws::{Spacetime订阅流, 订阅推送消息, 表增量更新};
 
 /// 单元格变更来源，用于严格防止 Echo Loop（回环死循环）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

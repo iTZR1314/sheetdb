@@ -4,6 +4,7 @@
 //! so network I/O never blocks the egui UI thread, while grid reads/writes execute directly via
 //! `crate::control::handle` on the UI thread without any TCP socket or external CLI process.
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,17 +14,28 @@ use std::time::Duration;
 use egui::{Color32, RichText, Ui, vec2};
 use serde_json::Value as Json;
 use sheetdb_compiler::生成SpacetimeDB模块;
-use sheetdb_ir::{分析架构, 架构变更};
-use sheetdb_sync::{GridCraft客户端, Spacetime客户端, 同步事件, 同步桥, 表格传输通道};
+use sheetdb_ir::{列定义, 列模式, 列类型, 列角色, 分析架构, 架构变更, 表定义};
+use sheetdb_sync::{
+    GridCraft客户端, SDB格式版本, Spacetime客户端, Spacetime订阅流, 写入工作台文件, 保存库缓存,
+    保存登录会话, 加载库缓存, 加载登录会话, 同步事件, 同步桥, 工作台文件, 权限策略行, 本地库缓存,
+    本地登录会话, 清除登录会话, 用户成员行, 用户权限快照, 注册账号到认证服务, 登录会话,
+    登录认证服务, 编码工作簿文件, 表格传输通道, 解包工作簿到临时路径, 读取工作台文件,
+    默认工作台路径,
+};
 
 use crate::SheetApp;
 use crate::control::Outcome;
 use crate::icons::Icon;
+use crate::sheetdb_admin::{AdminAction, AdminUiState};
 use crate::theme::Tokens;
 use crate::widgets::big_button;
 
 const DEFAULT_SERVER_URL: &str = "http://100.78.159.43:32100";
+const DEFAULT_AUTH_URL: &str = "http://100.78.159.43:32101";
+const DEFAULT_ADMIN_KEY: &str = "sheetdb-admin-2026";
 const DEFAULT_DATABASE: &str = "parkwise";
+const DEFAULT_USERNAME: &str = "admin";
+const DEFAULT_PASSWORD: &str = "123456";
 const DEFAULT_REMOTE_HOST: &str = "zhoumaosen@100.78.159.43";
 const DEFAULT_CONTAINER: &str = "sheetdb-stdb";
 const DEFAULT_POLL_MS: u64 = 500;
@@ -34,7 +46,11 @@ const MAX_LOG_LINES: usize = 30;
 #[derive(Clone, Debug)]
 pub struct SheetDbConfig {
     pub server_url: String,
+    pub auth_url: String,
     pub database: String,
+    pub username: String,
+    pub password: String,
+    pub auto_login: bool,
     pub remote_host: String,
     pub container: String,
     pub poll_ms: u64,
@@ -44,7 +60,11 @@ impl Default for SheetDbConfig {
     fn default() -> Self {
         Self {
             server_url: DEFAULT_SERVER_URL.to_string(),
+            auth_url: DEFAULT_AUTH_URL.to_string(),
             database: DEFAULT_DATABASE.to_string(),
+            username: DEFAULT_USERNAME.to_string(),
+            password: DEFAULT_PASSWORD.to_string(),
+            auto_login: true,
             remote_host: DEFAULT_REMOTE_HOST.to_string(),
             container: DEFAULT_CONTAINER.to_string(),
             poll_ms: DEFAULT_POLL_MS,
@@ -71,10 +91,11 @@ struct GridCmd {
     reply: Sender<Json>,
 }
 
-type DomainTree = Vec<(String, Vec<(String, Vec<String>)>)>;
+type DomainTree = Vec<(String, Vec<(String, Vec<(String, bool)>)>)>;
 
 enum WorkerEvent {
-    Connected { database: String, tables: usize, tree: DomainTree },
+    Connected { database: String, tables: usize, tree: DomainTree, user: 用户权限快照 },
+    AdminData { users: Vec<用户成员行>, policies: Vec<权限策略行> },
     Log(String),
     Toast(String),
     Error(String),
@@ -85,6 +106,7 @@ struct WorkerHandle {
     stop: Arc<AtomicBool>,
     force_sync: Arc<AtomicBool>,
     publish_schema: Arc<AtomicBool>,
+    admin_tx: Sender<AdminAction>,
     cmd_rx: Receiver<GridCmd>,
     event_rx: Receiver<WorkerEvent>,
 }
@@ -97,20 +119,37 @@ pub struct SheetDbUi {
     pub show_sidebar: bool,
     pub domain_tree: DomainTree,
     pub active_zone: Option<(String, String)>,
+    pub current_user: Option<用户权限快照>,
+    pub sdb_path: Option<PathBuf>,
+    pub admin: AdminUiState,
     pub logs: Vec<String>,
+    auto_login_checked: bool,
     worker: Option<WorkerHandle>,
 }
 
 impl Default for SheetDbUi {
     fn default() -> Self {
+        let mut config = SheetDbConfig::default();
+        if let Some(saved) = 加载登录会话() {
+            config.server_url = saved.server_url;
+            config.auth_url = saved.auth_url;
+            config.database = saved.database;
+            config.username = saved.username;
+            config.auto_login = saved.auto_login;
+            config.password.clear();
+        }
         Self {
-            config: SheetDbConfig::default(),
+            config,
             status: SheetDbStatus::default(),
             show_dialog: false,
             show_sidebar: true,
             domain_tree: Vec::new(),
             active_zone: None,
+            current_user: None,
+            sdb_path: None,
+            admin: AdminUiState::default(),
             logs: Vec::new(),
+            auto_login_checked: false,
             worker: None,
         }
     }
@@ -129,12 +168,16 @@ impl SheetDbUi {
     pub fn zone_of_table(&self, table: &str) -> Option<(String, String)> {
         for (domain, zones) in &self.domain_tree {
             for (zone, tables) in zones {
-                if tables.iter().any(|t| t == table) {
+                if tables.iter().any(|(t, _)| t == table) {
                     return Some((domain.clone(), zone.clone()));
                 }
             }
         }
         None
+    }
+
+    pub fn can_publish_schema(&self) -> bool {
+        self.current_user.as_ref().is_none_or(用户权限快照::可发布结构)
     }
 
     /// Returns whether `sheet_name` should be shown in the bottom tab strip for the active zone.
@@ -171,7 +214,7 @@ impl SheetDbUi {
             .unwrap_or("");
         for (domain, zones) in &self.domain_tree {
             for (zone, tables) in zones {
-                if tables.iter().any(|t| t == active_sheet) {
+                if tables.iter().any(|(t, _)| t == active_sheet) {
                     return Some(format!("{database} · {domain} / {zone}"));
                 }
             }
@@ -180,9 +223,49 @@ impl SheetDbUi {
     }
 
     pub fn connect(&mut self, ctx: &egui::Context) {
+        self.connect_internal(ctx, None);
+    }
+
+    pub fn connect_with_saved(&mut self, ctx: &egui::Context, saved: 本地登录会话) {
+        self.config.server_url = saved.server_url.clone();
+        self.config.auth_url = saved.auth_url.clone();
+        self.config.database = saved.database.clone();
+        self.config.username = saved.username.clone();
+        self.config.auto_login = saved.auto_login;
+        self.connect_internal(ctx, Some(saved));
+    }
+
+    pub fn open_sdb_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let sdb = match 读取工作台文件(&path) {
+            Ok(w) => w,
+            Err(err) => {
+                self.status = SheetDbStatus::Error(format!("打开 .sdb 失败：{err:#}"));
+                return;
+            }
+        };
+        self.sdb_path = Some(path);
+        self.config.server_url = sdb.connection.server_url.clone();
+        self.config.auth_url = sdb.connection.auth_url.clone();
+        self.config.database = sdb.connection.database.clone();
+        self.config.username = sdb.connection.username.clone();
+        self.config.auto_login = sdb.connection.auto_login;
+        if sdb.connection.token.is_empty() {
+            // 脱敏分享模板：打开登录窗让同事输入自己的账号密码
+            self.show_dialog = true;
+            self.push_log(format!("已载入分享模板（库：{}），请输入您的账号密码登录", sdb.connection.database));
+        } else {
+            self.connect_internal(ctx, Some(sdb.connection));
+        }
+    }
+
+    fn connect_internal(&mut self, ctx: &egui::Context, saved: Option<本地登录会话>) {
         self.disconnect();
         let server_url = self.config.server_url.trim().to_string();
+        let auth_url = self.config.auth_url.trim().to_string();
         let database = self.config.database.trim().to_string();
+        let username = self.config.username.trim().to_string();
+        let password = self.config.password.clone();
+        let auto_login = self.config.auto_login;
         if server_url.is_empty() || database.is_empty() {
             self.status = SheetDbStatus::Error("服务器地址和数据库名不能为空".to_string());
             return;
@@ -195,6 +278,7 @@ impl SheetDbUi {
         let publish_schema = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let (admin_tx, admin_rx) = mpsc::channel();
 
         let worker_stop = Arc::clone(&stop);
         let worker_force = Arc::clone(&force_sync);
@@ -202,19 +286,41 @@ impl SheetDbUi {
         let worker_ctx = ctx.clone();
 
         self.status = SheetDbStatus::Connecting;
-        self.push_log(format!("正在连接 {server_url} / {database} …"));
+        self.push_log(format!("正在以账号「{username}」连接 {database}（WebSocket 实时推送）…"));
+
+        let sdb_path = self.sdb_path.clone().or_else(|| 默认工作台路径(&database));
+        self.sdb_path = sdb_path.clone();
 
         let spawn_result = std::thread::Builder::new().name("sheetdb-sync".to_string()).spawn(move || {
-            let cfg = WorkerConfig { server_url, database, remote_host, container, poll_ms };
+            let cfg = WorkerConfig {
+                server_url,
+                auth_url,
+                database,
+                username,
+                password,
+                auto_login,
+                saved_session: saved,
+                sdb_path,
+                remote_host,
+                container,
+                poll_ms,
+            };
             let flags = WorkerFlags { stop: worker_stop, force_sync: worker_force, publish_schema: worker_publish };
-            run_worker(cfg, flags, cmd_tx, event_tx, worker_ctx);
+            run_worker(cfg, flags, admin_rx, cmd_tx, event_tx, worker_ctx);
         });
         if let Err(err) = spawn_result {
             self.status = SheetDbStatus::Error(format!("启动同步线程失败：{err}"));
             return;
         }
 
-        self.worker = Some(WorkerHandle { stop, force_sync, publish_schema, cmd_rx, event_rx });
+        self.worker = Some(WorkerHandle { stop, force_sync, publish_schema, admin_tx, cmd_rx, event_rx });
+    }
+
+    pub fn logout(&mut self) {
+        清除登录会话();
+        self.disconnect();
+        self.config.password.clear();
+        self.push_log("已退出登录并清除本地自动登录会话".to_string());
     }
 
     pub fn disconnect(&mut self) {
@@ -222,6 +328,7 @@ impl SheetDbUi {
             handle.stop.store(true, Ordering::SeqCst);
         }
         self.status = SheetDbStatus::Disconnected;
+        self.current_user = None;
     }
 
     pub fn trigger_sync_now(&self) {
@@ -233,6 +340,13 @@ impl SheetDbUi {
     pub fn trigger_publish_schema(&self) {
         if let Some(handle) = &self.worker {
             handle.publish_schema.store(true, Ordering::SeqCst);
+            handle.force_sync.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn send_admin(&self, action: AdminAction) {
+        if let Some(handle) = &self.worker {
+            let _ = handle.admin_tx.send(action);
             handle.force_sync.store(true, Ordering::SeqCst);
         }
     }
@@ -296,7 +410,13 @@ fn send_event(tx: &Sender<WorkerEvent>, ctx: &egui::Context, ev: WorkerEvent) {
 
 struct WorkerConfig {
     server_url: String,
+    auth_url: String,
     database: String,
+    username: String,
+    password: String,
+    auto_login: bool,
+    saved_session: Option<本地登录会话>,
+    sdb_path: Option<PathBuf>,
     remote_host: String,
     container: String,
     poll_ms: u64,
@@ -308,15 +428,56 @@ struct WorkerFlags {
     publish_schema: Arc<AtomicBool>,
 }
 
+fn resolve_session(cfg: &WorkerConfig) -> anyhow::Result<Option<登录会话>> {
+    if let Some(ref saved) = cfg.saved_session {
+        return Ok(Some(登录会话 {
+            账号: saved.username.clone(),
+            姓名: saved.name.clone(),
+            部门: saved.dept.clone(),
+            identity: saved.identity.clone(),
+            token: saved.token.clone(),
+        }));
+    }
+    if !cfg.auth_url.is_empty() && !cfg.username.is_empty() {
+        let sess = 登录认证服务(&cfg.auth_url, &cfg.username, &cfg.password)?;
+        if cfg.auto_login {
+            let _ = 保存登录会话(&本地登录会话 {
+                server_url: cfg.server_url.clone(),
+                auth_url: cfg.auth_url.clone(),
+                database: cfg.database.clone(),
+                username: sess.账号.clone(),
+                name: sess.姓名.clone(),
+                dept: sess.部门.clone(),
+                identity: sess.identity.clone(),
+                token: sess.token.clone(),
+                auto_login: true,
+            });
+        }
+        return Ok(Some(sess));
+    }
+    Ok(None)
+}
+
 fn run_worker(
     cfg: WorkerConfig,
     flags: WorkerFlags,
+    admin_rx: Receiver<AdminAction>,
     cmd_tx: Sender<GridCmd>,
     event_tx: Sender<WorkerEvent>,
     ctx: egui::Context,
 ) {
-    let client = Spacetime客户端::新建(&cfg.server_url, &cfg.database, None);
-    let schema = match client.拉取服务端架构() {
+    let session = match resolve_session(&cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            send_event(&event_tx, &ctx, WorkerEvent::Error(format!("登录失败：{err:#}")));
+            return;
+        }
+    };
+
+    let token = session.as_ref().map(|s| s.token.clone());
+    let admin_client = Spacetime客户端::新建(&cfg.server_url, &cfg.database, token.clone());
+    let client = Spacetime客户端::新建(&cfg.server_url, &cfg.database, token.clone());
+    let full_schema = match client.拉取服务端架构() {
         Ok(s) => s,
         Err(err) => {
             send_event(&event_tx, &ctx, WorkerEvent::Error(format!("{err:#}")));
@@ -324,57 +485,341 @@ fn run_worker(
         }
     };
 
-    let table_count = schema.表列表.len();
-    let tree = build_domain_tree(&schema);
-    send_event(&event_tx, &ctx, WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree });
+    let perm = if let Some(ref s) = session {
+        match client.查询当前用户权限(&s.identity) {
+            Ok(p) => p,
+            Err(err) => {
+                send_event(&event_tx, &ctx, WorkerEvent::Error(format!("权限校验失败：{err:#}")));
+                return;
+            }
+        }
+    } else {
+        用户权限快照::default()
+    };
+
+    let visible_schema = 同步桥::按权限过滤架构(&full_schema, &perm);
+    let table_count = visible_schema.表列表.len();
+    let tree = build_domain_tree(&visible_schema, &perm);
+    send_event(
+        &event_tx,
+        &ctx,
+        WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone() },
+    );
 
     let transport = ChannelTransport { cmd_tx, ctx: ctx.clone(), stop: Arc::clone(&flags.stop) };
     let grid = GridCraft客户端::从通道新建(Box::new(transport));
-    let mut bridge = 同步桥::新建(schema, client, grid);
+    let mut bridge = 同步桥::新建(visible_schema, client, grid);
 
-    match bridge.初始化同步() {
-        Ok(events) => emit_sync_events(&event_tx, &ctx, &events),
-        Err(err) => {
-            if !flags.stop.load(Ordering::SeqCst) {
-                send_event(&event_tx, &ctx, WorkerEvent::Error(format!("初始化同步失败：{err:#}")));
-            }
-            return;
-        }
-    }
-
-    sync_loop(&mut bridge, &cfg, &flags, &event_tx, &ctx);
-    send_event(&event_tx, &ctx, WorkerEvent::Stopped);
-}
-
-fn sync_loop(
-    bridge: &mut 同步桥,
-    cfg: &WorkerConfig,
-    flags: &WorkerFlags,
-    event_tx: &Sender<WorkerEvent>,
-    ctx: &egui::Context,
-) {
-    while !flags.stop.load(Ordering::SeqCst) {
-        sleep_interruptible(cfg.poll_ms, &flags.stop, &flags.force_sync);
-        if flags.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        if flags.publish_schema.swap(false, Ordering::SeqCst) {
-            handle_schema_publish(bridge, cfg, event_tx, ctx);
-        }
-        match bridge.同步一轮() {
-            Ok(events) => emit_sync_events(event_tx, ctx, &events),
-            Err(err) => {
-                if !flags.stop.load(Ordering::SeqCst) {
-                    send_event(event_tx, ctx, WorkerEvent::Log(format!("同步重试中：{err}")));
+    // 1. 优先从专属 .sdb 容器秒开恢复完整原生工作簿（保留列宽、样式、图表、# 自由表与快照），否则回退 JSON 缓存
+    let mut restored_from_sdb = false;
+    if let Some(ref sdb_file) = cfg.sdb_path {
+        if sdb_file.exists() {
+            if let Ok(ws_file) = 读取工作台文件(sdb_file) {
+                if let Ok(Some(tmp_xlsx)) = 解包工作簿到临时路径(&ws_file) {
+                    if bridge.从工作簿快照恢复(&tmp_xlsx.display().to_string(), &ws_file.table_cache).is_ok() {
+                        let _ = bridge.锁定只读受管表(&perm);
+                        restored_from_sdb = true;
+                        send_event(&event_tx, &ctx, WorkerEvent::Log(format!("📦 已从 {} 恢复完整工作簿样式与自由区", sdb_file.display())));
+                    }
                 }
             }
         }
+    }
+    if !restored_from_sdb {
+        if let Some(cached) = 加载库缓存(&cfg.database) {
+            if bridge.从本地缓存初始化(&cached.表快照矩阵).is_ok() {
+                let _ = bridge.锁定只读受管表(&perm);
+                send_event(&event_tx, &ctx, WorkerEvent::Log("⚡ 已从本地缓存秒开渲染，正在建立 WebSocket 实时订阅…".to_string()));
+            }
+        }
+    }
+
+    // 2. 建立 SpacetimeDB 2.19 原生 WebSocket 单行增量推送订阅流（零全表轮询！）
+    let queries = bridge.生成订阅查询列表();
+    let mut ws = match Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token.as_deref(), &queries) {
+        Ok(stream) => {
+            send_event(&event_tx, &ctx, WorkerEvent::Log("● WebSocket 实时推送已建立（单行增量模式，0 轮询）".to_string()));
+            Some(stream)
+        }
+        Err(err) => {
+            send_event(&event_tx, &ctx, WorkerEvent::Log(format!("WebSocket 握手失败，回退 HTTP 同步：{err}")));
+            if let Ok(events) = bridge.初始化同步() {
+                let _ = bridge.锁定只读受管表(&perm);
+                emit_sync_events(&event_tx, &ctx, &events);
+            }
+            None
+        }
+    };
+
+    sync_loop(&mut bridge, &mut ws, session.as_ref(), &admin_client, &cfg, &perm, &flags, &admin_rx, &event_tx, &ctx);
+    // 退出前静默保存当前完整工作簿（含用户刚调的样式与自由表）回 .sdb 容器
+    if let Some(ref sdb_file) = cfg.sdb_path {
+        let _ = save_sdb_workspace(bridge_ref(&mut bridge), session.as_ref(), &cfg, sdb_file, false);
+    }
+    send_event(&event_tx, &ctx, WorkerEvent::Stopped);
+}
+
+fn bridge_ref(b: &mut 同步桥) -> &mut 同步桥 {
+    b
+}
+
+fn save_sdb_workspace(
+    bridge: &mut 同步桥,
+    session: Option<&登录会话>,
+    cfg: &WorkerConfig,
+    target_path: &std::path::Path,
+    sanitize: bool,
+) -> anyhow::Result<()> {
+    let tmp_xlsx = std::env::temp_dir().join(format!("sheetdb_save_{}.xlsx", cfg.database));
+    let workbook_b64 = if bridge.导出当前工作簿到路径(&tmp_xlsx.display().to_string()).is_ok() {
+        编码工作簿文件(&tmp_xlsx).ok()
+    } else {
+        None
+    };
+    let conn = 本地登录会话 {
+        server_url: cfg.server_url.clone(),
+        auth_url: cfg.auth_url.clone(),
+        database: cfg.database.clone(),
+        username: session.map(|s| s.账号.clone()).unwrap_or_else(|| cfg.username.clone()),
+        name: session.map(|s| s.姓名.clone()).unwrap_or_default(),
+        dept: session.map(|s| s.部门.clone()).unwrap_or_default(),
+        identity: session.map(|s| s.identity.clone()).unwrap_or_default(),
+        token: session.map(|s| s.token.clone()).unwrap_or_default(),
+        auto_login: cfg.auto_login,
+    };
+    let mut ws_file = 工作台文件 {
+        version: SDB格式版本,
+        connection: conn,
+        schema: Some(bridge.当前架构().clone()),
+        table_cache: bridge.导出缓存矩阵(),
+        workbook_xlsx_base64: workbook_b64,
+    };
+    if sanitize {
+        ws_file = ws_file.脱敏模板();
+    }
+    写入工作台文件(target_path, &ws_file)
+}
+
+fn persist_cache(database: &str, bridge: &同步桥) {
+    let _ = 保存库缓存(&本地库缓存 {
+        database: database.to_string(),
+        schema: bridge.当前架构().clone(),
+        表快照矩阵: bridge.导出缓存矩阵(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_loop(
+    bridge: &mut 同步桥,
+    ws: &mut Option<Spacetime订阅流>,
+    session: Option<&登录会话>,
+    admin_client: &Spacetime客户端,
+    cfg: &WorkerConfig,
+    perm: &用户权限快照,
+    flags: &WorkerFlags,
+    admin_rx: &Receiver<AdminAction>,
+    event_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    let token = session.map(|s| s.token.as_str());
+    while !flags.stop.load(Ordering::SeqCst) {
+        while let Ok(action) = admin_rx.try_recv() {
+            if let AdminAction::SaveSdb { path, sanitize } = action {
+                match save_sdb_workspace(bridge, session, cfg, &path, sanitize) {
+                    Ok(()) => {
+                        let kind = if sanitize { "脱敏分享模板" } else { "云端工作台" };
+                        send_event(event_tx, ctx, WorkerEvent::Toast(format!("已保存{kind}：{}", path.display())));
+                    }
+                    Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("保存 .sdb 失败：{err}"))),
+                }
+                continue;
+            }
+            handle_admin_action(bridge, admin_client, cfg, perm, action, event_tx, ctx);
+            let queries = bridge.生成订阅查询列表();
+            *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
+            persist_cache(&cfg.database, bridge);
+        }
+        if flags.publish_schema.swap(false, Ordering::SeqCst) {
+            if !perm.可发布结构() {
+                send_event(event_tx, ctx, WorkerEvent::Toast(format!("无权限：角色「{}」不可发布表结构", perm.角色)));
+            } else {
+                handle_schema_publish(bridge, cfg, perm, event_tx, ctx);
+                let queries = bridge.生成订阅查询列表();
+                *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
+                persist_cache(&cfg.database, bridge);
+            }
+        }
+
+        if let Some(stream) = ws.as_mut() {
+            // 优先阻塞 120ms 接收服务端毫秒级 WebSocket 单行推送（0 HTTP 轮询）
+            match stream.拉取下一批增量(Duration::from_millis(120)) {
+                Ok(Some(msg)) => match bridge.应用推送增量(&msg) {
+                    Ok(events) => {
+                        let _ = bridge.锁定只读受管表(perm);
+                        emit_sync_events(event_tx, ctx, &events);
+                        persist_cache(&cfg.database, bridge);
+                    }
+                    Err(err) => send_event(event_tx, ctx, WorkerEvent::Log(format!("应用推送增量失败：{err}"))),
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    send_event(event_tx, ctx, WorkerEvent::Log(format!("WebSocket 断开，正在自动重连：{err}")));
+                    let queries = bridge.生成订阅查询列表();
+                    *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
+                }
+            }
+            // 检测本地用户编辑并上行提交（不触发任何全表 SELECT *）
+            if let Ok(events) = bridge.仅提交本地编辑() {
+                emit_sync_events(event_tx, ctx, &events);
+            }
+        } else {
+            sleep_interruptible(cfg.poll_ms, &flags.stop, &flags.force_sync);
+            if flags.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(events) = bridge.同步一轮() {
+                emit_sync_events(event_tx, ctx, &events);
+                persist_cache(&cfg.database, bridge);
+            }
+        }
+    }
+}
+
+fn handle_admin_action(
+    bridge: &mut 同步桥,
+    client: &Spacetime客户端,
+    cfg: &WorkerConfig,
+    perm: &用户权限快照,
+    action: AdminAction,
+    event_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    if !perm.可发布结构() {
+        send_event(event_tx, ctx, WorkerEvent::Toast("仅管理员可执行此操作".to_string()));
+        return;
+    }
+    match action {
+        AdminAction::Refresh => refresh_admin_data(client, event_tx, ctx),
+        AdminAction::SaveUser(row) => match client.保存用户成员(&row) {
+            Ok(()) => {
+                send_event(event_tx, ctx, WorkerEvent::Toast(format!("已更新账号「{}」为 {} ({})", row.账号, row.角色, row.状态)));
+                refresh_admin_data(client, event_tx, ctx);
+            }
+            Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("保存账号失败：{err}"))),
+        },
+        AdminAction::CreateUser { account, password, name, dept, role } => {
+            match 注册账号到认证服务(&cfg.auth_url, DEFAULT_ADMIN_KEY, &account, &password, &name, &dept) {
+                Ok(identity) => {
+                    let row = 用户成员行 { identity, 账号: account.clone(), 姓名: name, 部门: dept, 角色: role.clone(), 状态: "正常".to_string() };
+                    match client.保存用户成员(&row) {
+                        Ok(()) => {
+                            send_event(event_tx, ctx, WorkerEvent::Toast(format!("已创建账号「{account}」({role})")));
+                            refresh_admin_data(client, event_tx, ctx);
+                        }
+                        Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("写入角色表失败：{err}"))),
+                    }
+                }
+                Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("注册账号失败：{err}"))),
+            }
+        }
+        AdminAction::SavePolicy(row) => match client.保存权限策略(&row) {
+            Ok(()) => {
+                send_event(event_tx, ctx, WorkerEvent::Toast(format!("已保存策略：{} -> {}", row.角色, row.目标路径)));
+                refresh_admin_data(client, event_tx, ctx);
+            }
+            Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("保存策略失败：{err}"))),
+        },
+        AdminAction::DeletePolicy(id) => match client.删除权限策略(id) {
+            Ok(()) => {
+                send_event(event_tx, ctx, WorkerEvent::Toast(format!("已删除策略 #{id}")));
+                refresh_admin_data(client, event_tx, ctx);
+            }
+            Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("删除策略失败：{err}"))),
+        },
+        AdminAction::CreateTable { domain, zone, table_name, columns } => {
+            handle_create_table(bridge, cfg, perm, domain, zone, table_name, columns, event_tx, ctx);
+        }
+        AdminAction::SaveSdb { .. } => {}
+    }
+}
+
+fn refresh_admin_data(client: &Spacetime客户端, event_tx: &Sender<WorkerEvent>, ctx: &egui::Context) {
+    match client.查询全部用户与策略() {
+        Ok((users, policies)) => send_event(event_tx, ctx, WorkerEvent::AdminData { users, policies }),
+        Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("拉取权限数据失败：{err}"))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_create_table(
+    bridge: &mut 同步桥,
+    cfg: &WorkerConfig,
+    perm: &用户权限快照,
+    domain: String,
+    zone: String,
+    table_name: String,
+    columns: Vec<String>,
+    event_tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) {
+    let mut new_schema = bridge.当前架构().clone();
+    if new_schema.查找表(&table_name).is_some() {
+        send_event(event_tx, ctx, WorkerEvent::Toast(format!("表「{table_name}」已存在")));
+        return;
+    }
+    let col_defs: Vec<列定义> = columns
+        .into_iter()
+        .enumerate()
+        .map(|(idx, col_name)| {
+            let is_auto_pk = idx == 0 && (col_name.ends_with('号') || col_name.eq_ignore_ascii_case("id"));
+            let role = if idx == 0 {
+                if is_auto_pk { 列角色::自增主键 } else { 列角色::主键 }
+            } else {
+                列角色::普通列
+            };
+            let ty = if is_auto_pk {
+                列类型::无符号64
+            } else if col_name.ends_with('费') || col_name.ends_with("金额") || col_name.ends_with("数量") {
+                列类型::整数64
+            } else {
+                列类型::字符串
+            };
+            列定义 { 列名: col_name, 类型: ty, 角色: role, 模式: 列模式::输入, 公式: None, 备注: None }
+        })
+        .collect();
+    new_schema.表列表.push(表定义 {
+        域: Some(domain.clone()),
+        区: Some(zone.clone()),
+        表名: table_name.clone(),
+        列列表: col_defs,
+        规则列表: Vec::new(),
+    });
+    send_event(event_tx, ctx, WorkerEvent::Log(format!("正在创建并热发布 {domain}.{zone}.{table_name} …")));
+    if let Err(err) = compile_and_publish_remote(&new_schema, cfg) {
+        send_event(event_tx, ctx, WorkerEvent::Toast(format!("新建表热发布失败：{err}")));
+        return;
+    }
+    let table_count = new_schema.表列表.len();
+    let tree = build_domain_tree(&new_schema, perm);
+    match bridge.应用新架构并回填(new_schema, &[]) {
+        Ok(events) => {
+            let _ = bridge.锁定只读受管表(perm);
+            emit_sync_events(event_tx, ctx, &events);
+            send_event(
+                event_tx,
+                ctx,
+                WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone() },
+            );
+            send_event(event_tx, ctx, WorkerEvent::Toast(format!("已创建并热发布「{domain} / {zone} / {table_name}」！")));
+        }
+        Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("建表成功但刷新失败：{err}"))),
     }
 }
 
 fn handle_schema_publish(
     bridge: &mut 同步桥,
     cfg: &WorkerConfig,
+    perm: &用户权限快照,
     event_tx: &Sender<WorkerEvent>,
     ctx: &egui::Context,
 ) {
@@ -415,18 +860,23 @@ fn handle_schema_publish(
         })
         .collect();
     let table_count = new_schema.表列表.len();
-    let tree = build_domain_tree(&new_schema);
+    let tree = build_domain_tree(&new_schema, perm);
     match bridge.应用新架构并回填(new_schema, &backfill_tables) {
         Ok(events) => {
+            let _ = bridge.锁定只读受管表(perm);
             emit_sync_events(event_tx, ctx, &events);
-            send_event(event_tx, ctx, WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree });
+            send_event(
+                event_tx,
+                ctx,
+                WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone() },
+            );
             send_event(event_tx, ctx, WorkerEvent::Toast(format!("表结构热发布成功！当前共 {table_count} 张受管表")));
         }
         Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("发布成功但刷新失败：{err}"))),
     }
 }
 
-fn build_domain_tree(schema: &sheetdb_ir::工作簿架构) -> DomainTree {
+fn build_domain_tree(schema: &sheetdb_ir::工作簿架构, perm: &用户权限快照) -> DomainTree {
     schema
         .域区树()
         .into_iter()
@@ -438,7 +888,7 @@ fn build_domain_tree(schema: &sheetdb_ir::工作簿架构) -> DomainTree {
                         .表列表
                         .iter()
                         .filter(|t| t.所属域() == domain && t.所属区() == zone)
-                        .map(|t| t.表名.clone())
+                        .map(|t| (t.表名.clone(), !perm.可写路径(&t.完整路径())))
                         .collect();
                     (zone, tables)
                 })
@@ -520,8 +970,14 @@ fn emit_sync_events(tx: &Sender<WorkerEvent>, ctx: &egui::Context, events: &[同
     }
 }
 
-/// Per-frame tick called from `SheetApp::logic`: drains worker commands & status updates.
+/// Per-frame tick called from `SheetApp::logic`: triggers auto-login once and drains worker commands.
 pub fn tick(app: &mut SheetApp, ctx: &egui::Context) {
+    if !app.sheetdb.auto_login_checked {
+        app.sheetdb.auto_login_checked = true;
+        if let Some(saved) = 加载登录会话().filter(|s| s.auto_login && !s.token.is_empty()) {
+            app.sheetdb.connect_with_saved(ctx, saved);
+        }
+    }
     drain_events(app, ctx);
     if app.editor.is_some() {
         // Never steal focus or mutate cells while the user is actively typing in a cell.
@@ -542,14 +998,20 @@ fn drain_events(app: &mut SheetApp, ctx: &egui::Context) {
     }
     for ev in pending {
         match ev {
-            WorkerEvent::Connected { database, tables, tree } => {
+            WorkerEvent::Connected { database, tables, tree, user } => {
                 app.sheetdb.status = SheetDbStatus::Connected { database: database.clone(), tables };
                 app.sheetdb.active_zone = tree
                     .first()
                     .and_then(|(d, zs)| zs.first().map(|(z, _)| (d.clone(), z.clone())));
                 app.sheetdb.domain_tree = tree;
-                app.sheetdb.push_log(format!("✓ 已连接 {database}（{tables} 张受管表）"));
-                app.toast = Some((format!("SheetDB 已连接：{database}（{tables} 张表）"), crate::now_ms()));
+                let role_hint = if user.启用鉴权 { format!(" · {}({})", user.姓名, user.角色) } else { String::new() };
+                app.sheetdb.current_user = Some(user);
+                app.sheetdb.push_log(format!("✓ 已连接 {database}{role_hint}（可见 {tables} 张表）"));
+                app.toast = Some((format!("SheetDB 已连接：{database}{role_hint}"), crate::now_ms()));
+            }
+            WorkerEvent::AdminData { users, policies } => {
+                app.sheetdb.admin.users = users;
+                app.sheetdb.admin.policies = policies;
             }
             WorkerEvent::Log(line) => app.sheetdb.push_log(line),
             WorkerEvent::Toast(msg) => app.toast = Some((msg, crate::now_ms())),
@@ -597,11 +1059,20 @@ fn drain_commands(app: &mut SheetApp, ctx: &egui::Context) {
 pub fn title_bar_pill(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let (accent, fill, label) = match &app.sheetdb.status {
-        SheetDbStatus::Connected { database, .. } => (
-            Color32::from_rgb(0x22, 0xC5, 0x5E),
-            Color32::from_rgba_unmultiplied(0x16, 0xA3, 0x4A, 28),
-            format!("● {database}"),
-        ),
+        SheetDbStatus::Connected { database, .. } => {
+            let user_tag = app
+                .sheetdb
+                .current_user
+                .as_ref()
+                .filter(|u| u.启用鉴权 && !u.姓名.is_empty())
+                .map(|u| format!(" · {}({})", u.姓名, u.角色))
+                .unwrap_or_default();
+            (
+                Color32::from_rgb(0x22, 0xC5, 0x5E),
+                Color32::from_rgba_unmultiplied(0x16, 0xA3, 0x4A, 28),
+                format!("● {database}{user_tag}"),
+            )
+        }
         SheetDbStatus::Connecting => (
             Color32::from_rgb(0xF5, 0x9E, 0x0B),
             Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x06, 26),
@@ -630,10 +1101,38 @@ pub fn title_bar_pill(app: &mut SheetApp, ui: &mut Ui) {
 /// Ribbon tab contents for the `"SheetDB"` tab.
 pub fn ribbon_tab(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
+    if big_button(ui, Icon::Script, "打开\n.sdb", "打开专属 .sdb 云端工作台文件（含连接元数据、样式与 # 自由区）", false).clicked() {
+        if let Some(path) = rfd::FileDialog::new().add_filter("SheetDB 工作台 (.sdb)", &["sdb"]).pick_file() {
+            app.sheetdb.open_sdb_file(ui.ctx(), path);
+        }
+    }
+    let connected = app.sheetdb.is_connected();
+    if ui
+        .add_enabled_ui(connected, |ui| big_button(ui, Icon::Script, "保存\n.sdb", "将连接配置、自定义样式、图表与 # 自由表打包保存为 .sdb", false))
+        .inner
+        .clicked()
+        && connected
+    {
+        let default_name = format!("{}.sdb", app.sheetdb.config.database);
+        if let Some(path) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("SheetDB 工作台 (.sdb)", &["sdb"]).save_file() {
+            app.sheetdb.sdb_path = Some(path.clone());
+            app.sheetdb.send_admin(AdminAction::SaveSdb { path, sanitize: false });
+        }
+    }
+    if ui
+        .add_enabled_ui(connected, |ui| big_button(ui, Icon::Script, "分享\n模板", "导出不含个人 Token 的脱敏 .sdb 模板发给同事使用", false))
+        .inner
+        .clicked()
+        && connected
+    {
+        let default_name = format!("{}-模板.sdb", app.sheetdb.config.database);
+        if let Some(path) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("SheetDB 工作台模板 (.sdb)", &["sdb"]).save_file() {
+            app.sheetdb.send_admin(AdminAction::SaveSdb { path, sanitize: true });
+        }
+    }
     if big_button(ui, Icon::Script, "连接\n数据库", "配置并连接 SpacetimeDB 云端数据库", app.sheetdb.show_dialog).clicked() {
         app.sheetdb.show_dialog = true;
     }
-    let connected = app.sheetdb.is_connected();
     if ui
         .add_enabled_ui(connected, |ui| big_button(ui, Icon::Script, "立即\n同步", "立刻拉取最新远端数据并提交本地修改", false))
         .inner
@@ -642,11 +1141,29 @@ pub fn ribbon_tab(app: &mut SheetApp, ui: &mut Ui) {
     {
         app.sheetdb.trigger_sync_now();
     }
+    let can_publish = connected && app.sheetdb.can_publish_schema();
     if ui
-        .add_enabled_ui(connected, |ui| big_button(ui, Icon::Script, "发布\n结构", "将新建的非 # 工作表与新增列/公式一键热发布到云端", false))
+        .add_enabled_ui(can_publish, |ui| big_button(ui, Icon::Script, "新建\n域/表", "创建新的云端业务域、区与受管表并一键热发布", app.sheetdb.admin.show_new_table_dialog))
         .inner
         .clicked()
-        && connected
+        && can_publish
+    {
+        app.sheetdb.admin.show_new_table_dialog = true;
+    }
+    if ui
+        .add_enabled_ui(can_publish, |ui| big_button(ui, Icon::Script, "账号\n权限", "管理员工账号、角色分配与四级权限策略", app.sheetdb.admin.show_admin_dialog))
+        .inner
+        .clicked()
+        && can_publish
+    {
+        app.sheetdb.admin.show_admin_dialog = true;
+        app.sheetdb.send_admin(AdminAction::Refresh);
+    }
+    if ui
+        .add_enabled_ui(can_publish, |ui| big_button(ui, Icon::Script, "发布\n结构", "将新建的非 # 工作表与新增列/公式一键热发布到云端（仅管理员）", false))
+        .inner
+        .clicked()
+        && can_publish
     {
         app.sheetdb.trigger_publish_schema();
     }
@@ -725,11 +1242,13 @@ pub fn show_sidebar(app: &mut SheetApp, ui: &mut Ui) {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.label(RichText::new("蓝标 = 云端表  |  # = 本地自由区").size(11.0).color(t.text_dim));
                 ui.add_space(4.0);
-                let pub_btn = ui.add_sized(
-                    vec2(ui.available_width(), 28.0),
-                    egui::Button::new(RichText::new("发布表结构变更").size(12.5).color(t.text))
+                let can_pub = app.sheetdb.can_publish_schema();
+                let pub_btn = ui.add_enabled(
+                    can_pub,
+                    egui::Button::new(RichText::new(if can_pub { "发布表结构变更" } else { "发布表结构（仅管理员）" }).size(12.5).color(t.text))
                         .fill(t.hover)
-                        .corner_radius(6.0),
+                        .corner_radius(6.0)
+                        .min_size(vec2(ui.available_width(), 28.0)),
                 );
                 if pub_btn.on_hover_text("将新建的非 # 表及新增列/公式一键热发布到云端").clicked() {
                     app.sheetdb.trigger_publish_schema();
@@ -753,8 +1272,8 @@ fn sidebar_header(app: &mut SheetApp, ui: &mut Ui, db_name: &str, t: &Tokens) {
             if ui.small_button("收起").on_hover_text("收起左侧域区导航").clicked() {
                 app.sheetdb.show_sidebar = false;
             }
-            if ui.small_button("设置").on_hover_text("连接设置与同步日志").clicked() {
-                app.sheetdb.show_dialog = true;
+            if app.sheetdb.can_publish_schema() && ui.small_button("+新建").on_hover_text("新建云端域 / 区 / 表").clicked() {
+                app.sheetdb.admin.show_new_table_dialog = true;
             }
         });
     });
@@ -777,8 +1296,9 @@ fn sidebar_tree(
                     egui::CollapsingHeader::new(RichText::new(format!("{zone} ({})", tables.len())).size(12.0).color(t.text_dim))
                         .default_open(true)
                         .show(ui, |ui| {
-                            for table in tables {
-                                sidebar_table_row(ui, table, active_sheet == table, t, activate_target);
+                            for (table, read_only) in tables {
+                                let display = if *read_only { format!("{table} (只读)") } else { table.clone() };
+                                sidebar_table_row(ui, table, &display, active_sheet == table, t, activate_target);
                             }
                         });
                 }
@@ -809,6 +1329,7 @@ pub fn paint_ink_centered(
 fn sidebar_table_row(
     ui: &mut Ui,
     table: &str,
+    display: &str,
     selected: bool,
     t: &Tokens,
     activate_target: &mut Option<String>,
@@ -838,7 +1359,7 @@ fn sidebar_table_row(
         ui.painter().rect_filled(bar, 1.5, Color32::from_rgb(0x25, 0x63, 0xEB));
     }
     let text_color = if selected { Color32::from_rgb(0x60, 0xA5, 0xFA) } else { t.text };
-    paint_ink_centered(ui.painter(), rect, rect.left() + 14.0, table, crate::theme::ui_font(12.5), text_color);
+    paint_ink_centered(ui.painter(), rect, rect.left() + 14.0, display, crate::theme::ui_font(12.5), text_color);
     if resp.clicked() {
         *activate_target = Some(table.to_string());
     }
@@ -846,6 +1367,7 @@ fn sidebar_table_row(
 
 /// Modal dialog for configuring, connecting, and inspecting SheetDB live sync.
 pub fn show_dialog(app: &mut SheetApp, ctx: &egui::Context) {
+    crate::sheetdb_admin::show_windows(app, ctx);
     if !app.sheetdb.show_dialog {
         return;
     }
@@ -870,32 +1392,47 @@ fn dialog_body(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.server_url).desired_width(290.0));
         ui.end_row();
 
+        ui.label("认证服务：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.auth_url).desired_width(290.0));
+        ui.end_row();
+
         ui.label("数据库名：");
         ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.database).desired_width(290.0));
+        ui.end_row();
+
+        ui.label("登录账号：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.username).desired_width(290.0));
+        ui.end_row();
+
+        ui.label("登录密码：");
+        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.password).password(true).desired_width(290.0));
         ui.end_row();
     });
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("快捷选择：").small());
-        for preset in ["parkwise", "zh-inventory", "zh-algebra-ivm"] {
-            if ui.small_button(preset).clicked() {
-                app.sheetdb.config.database = preset.to_string();
+        ui.label(RichText::new("快捷测试账号：").small());
+        for (user, label) in [("admin", "admin(管理员)"), ("zhaoshang", "zhaoshang(招商经理)"), ("caiwu", "caiwu(财务专员)")] {
+            if ui.small_button(label).clicked() {
+                app.sheetdb.config.username = user.to_string();
+                app.sheetdb.config.password = "123456".to_string();
             }
         }
     });
 
-    ui.add_space(8.0);
+    ui.add_space(4.0);
+    ui.checkbox(&mut app.sheetdb.config.auto_login, "记住登录状态（下次打开自动免登，本地缓存秒开）");
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         let busy = app.sheetdb.is_busy();
-        if ui.add_enabled(!busy, egui::Button::new("连接并同步")).clicked() {
+        if ui.add_enabled(!busy, egui::Button::new("登录并连接")).clicked() {
             app.sheetdb.connect(ctx);
         }
         if ui.add_enabled(busy, egui::Button::new("断开连接")).clicked() {
             app.sheetdb.disconnect();
         }
-        if ui.add_enabled(app.sheetdb.is_connected(), egui::Button::new("立即同步")).clicked() {
-            app.sheetdb.trigger_sync_now();
+        if ui.button("退出登录").on_hover_text("断开并清除本机保存的自动登录 Token").clicked() {
+            app.sheetdb.logout();
         }
         if ui.add_enabled(app.sheetdb.is_connected(), egui::Button::new("发布表结构")).clicked() {
             app.sheetdb.trigger_publish_schema();

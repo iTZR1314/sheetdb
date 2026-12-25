@@ -236,6 +236,338 @@ fn 解码分块正文(mut 剩余: &[u8]) -> Result<Vec<u8>> {
     Ok(输出)
 }
 
+/// 登录 `sheetdb-auth` 后获取的真实 SpacetimeDB ES256 身份会话。
+#[derive(Debug, Clone)]
+pub struct 登录会话 {
+    pub 账号: String,
+    pub 姓名: String,
+    pub 部门: String,
+    pub identity: String,
+    pub token: String,
+}
+
+/// 单条角色权限策略。
+#[derive(Debug, Clone)]
+pub struct 权限策略项 {
+    pub 目标路径: String,
+    pub 允许查看: bool,
+    pub 允许新增: bool,
+    pub 允许修改: bool,
+    pub 允许删除: bool,
+    pub 允许发布结构: bool,
+}
+
+/// 当前登录用户在目标库中的有效权限快照。
+#[derive(Debug, Clone, Default)]
+pub struct 用户权限快照 {
+    pub 账号: String,
+    pub 姓名: String,
+    pub 部门: String,
+    pub 角色: String,
+    pub 启用鉴权: bool,
+    pub 策略列表: Vec<权限策略项>,
+}
+
+impl 用户权限快照 {
+    pub fn 是否管理员(&self) -> bool {
+        !self.启用鉴权 || self.角色 == "管理员"
+    }
+
+    pub fn 可查看路径(&self, 目标路径: &str) -> bool {
+        if self.是否管理员() {
+            return true;
+        }
+        self.策略列表
+            .iter()
+            .any(|p| p.允许查看 && 权限路径匹配(&p.目标路径, 目标路径))
+    }
+
+    pub fn 可写路径(&self, 目标路径: &str) -> bool {
+        if self.是否管理员() {
+            return true;
+        }
+        self.策略列表
+            .iter()
+            .any(|p| (p.允许新增 || p.允许修改) && 权限路径匹配(&p.目标路径, 目标路径))
+    }
+
+    pub fn 可发布结构(&self) -> bool {
+        if self.是否管理员() {
+            return true;
+        }
+        self.策略列表.iter().any(|p| p.允许发布结构)
+    }
+}
+
+pub fn 权限路径匹配(模式: &str, 目标: &str) -> bool {
+    let p = 模式.trim();
+    if p == "*" || p == 目标 {
+        return true;
+    }
+    if let Some(前缀) = p.strip_suffix(".*") {
+        return 目标 == 前缀 || 目标.starts_with(&format!("{前缀}."));
+    }
+    false
+}
+
+/// 调用 `sheetdb-auth` `/auth/login` 完成账密校验并拿回真实 SpacetimeDB ES256 JWT。
+pub fn 登录认证服务(认证地址: &str, 账号: &str, 密码: &str) -> Result<登录会话> {
+    let 去掉协议 = 认证地址
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| 认证地址.trim().strip_prefix("https://"))
+        .unwrap_or(认证地址.trim());
+    let 主机端口 = 去掉协议.split('/').next().unwrap_or(去掉协议);
+    let mut 流 = TcpStream::connect(主机端口)
+        .with_context(|| format!("无法连接认证服务 {主机端口}"))?;
+    let 正文 = serde_json::json!({ "账号": 账号, "密码": 密码 }).to_string();
+    let 报文 = format!(
+        "POST /auth/login HTTP/1.1\r\nHost: {主机端口}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
+        正文.len()
+    );
+    流.write_all(报文.as_bytes())?;
+    流.flush()?;
+    let mut 响应字节 = Vec::new();
+    流.read_to_end(&mut 响应字节)?;
+    let (状态码, 响应正文) = 解析Http响应(&响应字节)?;
+    let 值: Value = serde_json::from_str(&响应正文)
+        .with_context(|| format!("认证服务返回非法 JSON：{响应正文}"))?;
+    if 状态码 != 200 || 值.get("ok").and_then(Value::as_bool) != Some(true) {
+        let 错误 = 值.get("error").and_then(Value::as_str).unwrap_or("登录失败");
+        bail!("{错误}");
+    }
+    Ok(登录会话 {
+        账号: 值.get("账号").and_then(Value::as_str).unwrap_or(账号).to_string(),
+        姓名: 值.get("姓名").and_then(Value::as_str).unwrap_or(账号).to_string(),
+        部门: 值.get("部门").and_then(Value::as_str).unwrap_or("").to_string(),
+        identity: 值.get("identity").and_then(Value::as_str).context("缺少 identity")?.to_string(),
+        token: 值.get("token").and_then(Value::as_str).context("缺少 token")?.to_string(),
+    })
+}
+
+impl Spacetime客户端 {
+    /// 查询当前登录 identity 在目标库中的角色与权限策略（若库未启用 `_sheetdb_users` 则视为开放模式）。
+    pub fn 查询当前用户权限(&self, identity: &str) -> Result<用户权限快照> {
+        let Ok(用户表) = self.查询全表("sheetdb_users") else {
+            return Ok(用户权限快照::default());
+        };
+        if 用户表.行列表.is_empty() {
+            return Ok(用户权限快照::default());
+        }
+        let 找列 = |表: &表快照, 名: &str| 表.列名列表.iter().position(|c| c == 名);
+        let id列 = 找列(&用户表, "identity").unwrap_or(0);
+        let 账号列 = 找列(&用户表, "账号").unwrap_or(1);
+        let 姓名列 = 找列(&用户表, "姓名").unwrap_or(2);
+        let 部门列 = 找列(&用户表, "部门").unwrap_or(3);
+        let 角色列 = 找列(&用户表, "角色").unwrap_or(4);
+        let 状态列 = 找列(&用户表, "状态").unwrap_or(5);
+
+        let 匹配行 = 用户表.行列表.iter().find(|行| {
+            行.get(id列).and_then(Value::as_str) == Some(identity)
+        });
+        let Some(行) = 匹配行 else {
+            bail!("当前账号尚未加入该数据库的角色成员表，请联系管理员授权");
+        };
+        let 状态 = 行.get(状态列).and_then(Value::as_str).unwrap_or("正常");
+        if 状态 != "正常" {
+            bail!("该账号在本库已被禁用");
+        }
+        let 角色 = 行.get(角色列).and_then(Value::as_str).unwrap_or("").to_string();
+        let mut 策略列表 = Vec::new();
+        if let Ok(策略表) = self.查询全表("sheetdb_policies") {
+            let p角色 = 找列(&策略表, "角色").unwrap_or(1);
+            let p路径 = 找列(&策略表, "目标路径").unwrap_or(2);
+            let p看 = 找列(&策略表, "允许查看").unwrap_or(3);
+            let p增 = 找列(&策略表, "允许新增").unwrap_or(4);
+            let p改 = 找列(&策略表, "允许修改").unwrap_or(5);
+            let p删 = 找列(&策略表, "允许删除").unwrap_or(6);
+            let p发 = 找列(&策略表, "允许发布结构").unwrap_or(7);
+            for p行 in &策略表.行列表 {
+                if p行.get(p角色).and_then(Value::as_str) == Some(角色.as_str()) {
+                    策略列表.push(权限策略项 {
+                        目标路径: p行.get(p路径).and_then(Value::as_str).unwrap_or("").to_string(),
+                        允许查看: p行.get(p看).and_then(Value::as_bool).unwrap_or(false),
+                        允许新增: p行.get(p增).and_then(Value::as_bool).unwrap_or(false),
+                        允许修改: p行.get(p改).and_then(Value::as_bool).unwrap_or(false),
+                        允许删除: p行.get(p删).and_then(Value::as_bool).unwrap_or(false),
+                        允许发布结构: p行.get(p发).and_then(Value::as_bool).unwrap_or(false),
+                    });
+                }
+            }
+        }
+        Ok(用户权限快照 {
+            账号: 行.get(账号列).and_then(Value::as_str).unwrap_or("").to_string(),
+            姓名: 行.get(姓名列).and_then(Value::as_str).unwrap_or("").to_string(),
+            部门: 行.get(部门列).and_then(Value::as_str).unwrap_or("").to_string(),
+            角色,
+            启用鉴权: true,
+            策略列表,
+        })
+    }
+}
+
+/// 管理员在桌面端维护的单条账号成员记录（映射 `sheetdb_users`）。
+#[derive(Debug, Clone)]
+pub struct 用户成员行 {
+    pub identity: String,
+    pub 账号: String,
+    pub 姓名: String,
+    pub 部门: String,
+    pub 角色: String,
+    pub 状态: String,
+}
+
+/// 管理员在桌面端维护的单条权限策略记录（映射 `sheetdb_policies`）。
+#[derive(Debug, Clone)]
+pub struct 权限策略行 {
+    pub 策略号: u64,
+    pub 角色: String,
+    pub 目标路径: String,
+    pub 允许查看: bool,
+    pub 允许新增: bool,
+    pub 允许修改: bool,
+    pub 允许删除: bool,
+    pub 允许发布结构: bool,
+}
+
+/// 管理员向 `sheetdb-auth` `/auth/register` 注册新账号并签发真实 SpacetimeDB Identity。
+pub fn 注册账号到认证服务(
+    认证地址: &str,
+    管理密钥: &str,
+    账号: &str,
+    密码: &str,
+    姓名: &str,
+    部门: &str,
+) -> Result<String> {
+    let 去掉协议 = 认证地址
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| 认证地址.trim().strip_prefix("https://"))
+        .unwrap_or(认证地址.trim());
+    let 主机端口 = 去掉协议.split('/').next().unwrap_or(去掉协议);
+    let mut 流 = TcpStream::connect(主机端口)
+        .with_context(|| format!("无法连接认证服务 {主机端口}"))?;
+    let 正文 = serde_json::json!({
+        "账号": 账号,
+        "密码": 密码,
+        "姓名": 姓名,
+        "部门": 部门,
+    })
+    .to_string();
+    let 报文 = format!(
+        "POST /auth/register HTTP/1.1\r\nHost: {主机端口}\r\nContent-Type: application/json\r\nX-Admin-Key: {管理密钥}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
+        正文.len()
+    );
+    流.write_all(报文.as_bytes())?;
+    流.flush()?;
+    let mut 响应字节 = Vec::new();
+    流.read_to_end(&mut 响应字节)?;
+    let (状态码, 响应正文) = 解析Http响应(&响应字节)?;
+    let 值: Value = serde_json::from_str(&响应正文)
+        .with_context(|| format!("认证服务返回非法 JSON：{响应正文}"))?;
+    if 状态码 != 200 || 值.get("ok").and_then(Value::as_bool) != Some(true) {
+        let 错误 = 值.get("error").and_then(Value::as_str).unwrap_or("注册账号失败");
+        bail!("{错误}");
+    }
+    Ok(值
+        .get("identity")
+        .and_then(Value::as_str)
+        .context("认证服务响应缺少 identity")?
+        .to_string())
+}
+
+impl Spacetime客户端 {
+    /// 查询全库 `sheetdb_users` 与 `sheetdb_policies` 供管理员控制台展示。
+    pub fn 查询全部用户与策略(&self) -> Result<(Vec<用户成员行>, Vec<权限策略行>)> {
+        let 找列 = |表: &表快照, 名: &str| 表.列名列表.iter().position(|c| c == 名);
+        let 用户列表 = self
+            .查询全表("sheetdb_users")
+            .map(|表| {
+                let id列 = 找列(&表, "identity").unwrap_or(0);
+                let 账号列 = 找列(&表, "账号").unwrap_or(1);
+                let 姓名列 = 找列(&表, "姓名").unwrap_or(2);
+                let 部门列 = 找列(&表, "部门").unwrap_or(3);
+                let 角色列 = 找列(&表, "角色").unwrap_or(4);
+                let 状态列 = 找列(&表, "状态").unwrap_or(5);
+                表.行列表
+                    .iter()
+                    .map(|行| 用户成员行 {
+                        identity: 行.get(id列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        账号: 行.get(账号列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        姓名: 行.get(姓名列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        部门: 行.get(部门列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        角色: 行.get(角色列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        状态: 行.get(状态列).and_then(Value::as_str).unwrap_or("正常").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let 策略列表 = self
+            .查询全表("sheetdb_policies")
+            .map(|表| {
+                let 号列 = 找列(&表, "策略号").unwrap_or(0);
+                let 角色列 = 找列(&表, "角色").unwrap_or(1);
+                let 路径列 = 找列(&表, "目标路径").unwrap_or(2);
+                let 看列 = 找列(&表, "允许查看").unwrap_or(3);
+                let 增列 = 找列(&表, "允许新增").unwrap_or(4);
+                let 改列 = 找列(&表, "允许修改").unwrap_or(5);
+                let 删列 = 找列(&表, "允许删除").unwrap_or(6);
+                let 发列 = 找列(&表, "允许发布结构").unwrap_or(7);
+                表.行列表
+                    .iter()
+                    .map(|行| 权限策略行 {
+                        策略号: 行.get(号列).and_then(Value::as_u64).unwrap_or(0),
+                        角色: 行.get(角色列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        目标路径: 行.get(路径列).and_then(Value::as_str).unwrap_or("").to_string(),
+                        允许查看: 行.get(看列).and_then(Value::as_bool).unwrap_or(false),
+                        允许新增: 行.get(增列).and_then(Value::as_bool).unwrap_or(false),
+                        允许修改: 行.get(改列).and_then(Value::as_bool).unwrap_or(false),
+                        允许删除: 行.get(删列).and_then(Value::as_bool).unwrap_or(false),
+                        允许发布结构: 行.get(发列).and_then(Value::as_bool).unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok((用户列表, 策略列表))
+    }
+
+    pub fn 保存用户成员(&self, 行: &用户成员行) -> Result<()> {
+        self.调用事务(
+            "upsert_sheetdb_user",
+            &[
+                Value::String(行.identity.clone()),
+                Value::String(行.账号.clone()),
+                Value::String(行.姓名.clone()),
+                Value::String(行.部门.clone()),
+                Value::String(行.角色.clone()),
+                Value::String(行.状态.clone()),
+            ],
+        )
+    }
+
+    pub fn 保存权限策略(&self, 行: &权限策略行) -> Result<()> {
+        self.调用事务(
+            "upsert_sheetdb_policy",
+            &[
+                serde_json::json!(行.策略号),
+                Value::String(行.角色.clone()),
+                Value::String(行.目标路径.clone()),
+                Value::Bool(行.允许查看),
+                Value::Bool(行.允许新增),
+                Value::Bool(行.允许修改),
+                Value::Bool(行.允许删除),
+                Value::Bool(行.允许发布结构),
+            ],
+        )
+    }
+
+    pub fn 删除权限策略(&self, 策略号: u64) -> Result<()> {
+        self.调用事务("delete_sheetdb_policy", &[serde_json::json!(策略号)])
+    }
+}
+
 /// UTF-8 安全的 URL 路径段百分号编码（用于中文 Reducer 名与库名）。
 pub fn 百分号编码(原文: &str) -> String {
     原文.bytes()

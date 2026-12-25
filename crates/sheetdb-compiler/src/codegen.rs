@@ -130,6 +130,48 @@ fn 生成表定义源码(已分析: &已分析架构) -> String {
         writeln!(输出, "}}\n").unwrap();
     }
 
+    // 内置账号与权限策略系统表（供服务端强鉴权、USER.* 公式与桌面端角色视图使用）
+    writeln!(输出, "/// 内置账号角色映射表：将 SpacetimeDB 不可伪造的 Identity 映射到业务账号与角色。").unwrap();
+    writeln!(输出, "#[table(accessor = _sheetdb_users, public)]").unwrap();
+    writeln!(输出, "#[derive(Clone, Debug)]").unwrap();
+    writeln!(输出, "pub struct _SheetDbUserRow {{").unwrap();
+    writeln!(输出, "    #[primary_key]").unwrap();
+    writeln!(输出, "    pub identity: String,").unwrap();
+    writeln!(输出, "    #[default(\"\")]").unwrap();
+    writeln!(输出, "    pub 账号: String,").unwrap();
+    writeln!(输出, "    #[default(\"\")]").unwrap();
+    writeln!(输出, "    pub 姓名: String,").unwrap();
+    writeln!(输出, "    #[default(\"\")]").unwrap();
+    writeln!(输出, "    pub 部门: String,").unwrap();
+    writeln!(输出, "    #[default(\"\")]").unwrap();
+    writeln!(输出, "    pub 角色: String,").unwrap();
+    writeln!(输出, "    #[default(\"正常\")]").unwrap();
+    writeln!(输出, "    pub 状态: String,").unwrap();
+    writeln!(输出, "}}\n").unwrap();
+
+    writeln!(输出, "/// 内置四级权限策略表（域 / 区 / 表路径匹配 + CRUD / 发布结构控制）。").unwrap();
+    writeln!(输出, "#[table(accessor = _sheetdb_policies, public)]").unwrap();
+    writeln!(输出, "#[derive(Clone, Debug)]").unwrap();
+    writeln!(输出, "pub struct _SheetDbPolicyRow {{").unwrap();
+    writeln!(输出, "    #[primary_key]").unwrap();
+    writeln!(输出, "    #[auto_inc]").unwrap();
+    writeln!(输出, "    pub 策略号: u64,").unwrap();
+    writeln!(输出, "    #[default(\"\")]").unwrap();
+    writeln!(输出, "    pub 角色: String,").unwrap();
+    writeln!(输出, "    #[default(\"*\")]").unwrap();
+    writeln!(输出, "    pub 目标路径: String,").unwrap();
+    writeln!(输出, "    #[default(false)]").unwrap();
+    writeln!(输出, "    pub 允许查看: bool,").unwrap();
+    writeln!(输出, "    #[default(false)]").unwrap();
+    writeln!(输出, "    pub 允许新增: bool,").unwrap();
+    writeln!(输出, "    #[default(false)]").unwrap();
+    writeln!(输出, "    pub 允许修改: bool,").unwrap();
+    writeln!(输出, "    #[default(false)]").unwrap();
+    writeln!(输出, "    pub 允许删除: bool,").unwrap();
+    writeln!(输出, "    #[default(false)]").unwrap();
+    writeln!(输出, "    pub 允许发布结构: bool,").unwrap();
+    writeln!(输出, "}}\n").unwrap();
+
     输出
 }
 
@@ -173,6 +215,8 @@ fn 生成事务源码(已分析: &已分析架构) -> String {
     writeln!(输出, "    }}").unwrap();
     writeln!(输出, "}}\n").unwrap();
 
+    生成权限底座源码(&mut 输出);
+
     // 1. 生成每张表的行级刷新函数与全表回填事务（用于热新增公式列后一键回填历史行）
     for 表 in &已分析.架构.表列表 {
         生成刷新辅助函数(已分析, 表, &mut 输出);
@@ -200,6 +244,166 @@ fn 生成事务源码(已分析: &已分析架构) -> String {
     输出
 }
 
+/// 生成内置账号角色鉴权、路径通配符匹配与管理员维护 Reducer。
+fn 生成权限底座源码(输出: &mut String) {
+    输出.push_str(
+        r#"#[derive(Clone, Debug, Default)]
+struct __SheetDbCurrentUser {
+    账号: String,
+    姓名: String,
+    部门: String,
+    角色: String,
+}
+
+fn __sheetdb_current_user(ctx: &ReducerContext) -> __SheetDbCurrentUser {
+    let hex = ctx.sender().to_hex().to_string();
+    ctx.db
+        ._sheetdb_users()
+        .identity()
+        .find(hex)
+        .map(|u| __SheetDbCurrentUser {
+            账号: u.账号,
+            姓名: u.姓名,
+            部门: u.部门,
+            角色: u.角色,
+        })
+        .unwrap_or_default()
+}
+
+fn __sheetdb_path_matches(pattern: &str, target: &str) -> bool {
+    let p = pattern.trim();
+    if p == "*" || p == target {
+        return true;
+    }
+    if let Some(prefix) = p.strip_suffix(".*") {
+        return target == prefix || target.starts_with(&format!("{prefix}."));
+    }
+    false
+}
+
+fn __sheetdb_check_perm(
+    ctx: &ReducerContext,
+    target_path: &str,
+    action: &str,
+) -> Result<__SheetDbCurrentUser, String> {
+    // 若尚未配置任何账号成员（初始化/开发模式），放行以便灌数与冷启动
+    if ctx.db._sheetdb_users().iter().next().is_none() {
+        return Ok(__SheetDbCurrentUser {
+            账号: "bootstrap".to_string(),
+            姓名: "系统初始化".to_string(),
+            部门: "系统".to_string(),
+            角色: "管理员".to_string(),
+        });
+    }
+    let hex = ctx.sender().to_hex().to_string();
+    let Some(u) = ctx.db._sheetdb_users().identity().find(hex) else {
+        return Err("未授权：请先在桌面端使用有效账号登录".to_string());
+    };
+    if u.状态 != "正常" {
+        return Err(format!("账号「{}」已被禁用，请联系管理员", u.账号));
+    }
+    let current = __SheetDbCurrentUser {
+        账号: u.账号.clone(),
+        姓名: u.姓名.clone(),
+        部门: u.部门.clone(),
+        角色: u.角色.clone(),
+    };
+    if u.角色 == "管理员" {
+        return Ok(current);
+    }
+    let allowed = ctx.db._sheetdb_policies().iter().any(|pol| {
+        if pol.角色 != u.角色 || !__sheetdb_path_matches(&pol.目标路径, target_path) {
+            return false;
+        }
+        match action {
+            "查看" => pol.允许查看,
+            "新增" => pol.允许新增,
+            "修改" => pol.允许修改,
+            "删除" => pol.允许删除,
+            "发布结构" => pol.允许发布结构,
+            _ => false,
+        }
+    });
+    if !allowed {
+        return Err(format!(
+            "无权限：角色「{}」不可对「{target_path}」执行{action}操作",
+            u.角色
+        ));
+    }
+    Ok(current)
+}
+
+#[reducer]
+pub fn upsert_sheetdb_user(
+    ctx: &ReducerContext,
+    identity: String,
+    账号: String,
+    姓名: String,
+    部门: String,
+    角色: String,
+    状态: String,
+) -> Result<(), String> {
+    let caller = __sheetdb_check_perm(ctx, "_sheetdb_users", "修改")?;
+    if caller.角色 != "管理员" {
+        return Err("仅管理员可维护账号角色表".to_string());
+    }
+    let row = _SheetDbUserRow { identity: identity.clone(), 账号, 姓名, 部门, 角色, 状态 };
+    if ctx.db._sheetdb_users().identity().find(identity).is_some() {
+        ctx.db._sheetdb_users().identity().update(row);
+    } else {
+        ctx.db._sheetdb_users().insert(row);
+    }
+    Ok(())
+}
+
+#[reducer]
+pub fn upsert_sheetdb_policy(
+    ctx: &ReducerContext,
+    策略号: u64,
+    角色: String,
+    目标路径: String,
+    允许查看: bool,
+    允许新增: bool,
+    允许修改: bool,
+    允许删除: bool,
+    允许发布结构: bool,
+) -> Result<(), String> {
+    let caller = __sheetdb_check_perm(ctx, "_sheetdb_policies", "修改")?;
+    if caller.角色 != "管理员" {
+        return Err("仅管理员可维护权限策略表".to_string());
+    }
+    let row = _SheetDbPolicyRow {
+        策略号,
+        角色,
+        目标路径,
+        允许查看,
+        允许新增,
+        允许修改,
+        允许删除,
+        允许发布结构,
+    };
+    if 策略号 > 0 && ctx.db._sheetdb_policies().策略号().find(策略号).is_some() {
+        ctx.db._sheetdb_policies().策略号().update(row);
+    } else {
+        ctx.db._sheetdb_policies().insert(row);
+    }
+    Ok(())
+}
+
+#[reducer]
+pub fn delete_sheetdb_policy(ctx: &ReducerContext, 策略号: u64) -> Result<(), String> {
+    let caller = __sheetdb_check_perm(ctx, "_sheetdb_policies", "删除")?;
+    if caller.角色 != "管理员" {
+        return Err("仅管理员可删除权限策略".to_string());
+    }
+    ctx.db._sheetdb_policies().策略号().delete(策略号);
+    Ok(())
+}
+
+"#,
+    );
+}
+
 fn 生成刷新辅助函数(已分析: &已分析架构, 表: &表定义, 输出: &mut String) {
     let 主键 = 表.主键列().unwrap();
     let 访问器名 = 转蛇形命名(&表.表名);
@@ -218,6 +422,7 @@ fn 生成刷新辅助函数(已分析: &已分析架构, 表: &表定义, 输出
         "fn refresh_{访问器名}_row(ctx: &ReducerContext, key: {主键引用类型}, ivm_ops: &[__IvmOp<'_>]) -> Result<(), String> {{"
     )
     .unwrap();
+    writeln!(输出, "    let __user = __sheetdb_current_user(ctx);").unwrap();
     writeln!(
         输出,
         "    let existed = ctx.db.{访问器名}().{}().find({主键自有表达式});",
@@ -514,7 +719,7 @@ fn 生成写入事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
     }
     writeln!(输出, ") -> Result<(), String> {{").unwrap();
 
-    // 查找旧行
+    // 0. 查找旧行以区分新增/修改，并在服务端事务入口强校验账号与角色权限
     if 主键.角色 == 列角色::自增主键 {
         writeln!(
             输出,
@@ -530,6 +735,12 @@ fn 生成写入事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
         )
         .unwrap();
     }
+    let 完整路径 = 转义Rust字符串(&表.完整路径());
+    writeln!(
+        输出,
+        "    let __user = __sheetdb_check_perm(ctx, \"{完整路径}\", if old.is_some() {{ \"修改\" }} else {{ \"新增\" }})?;"
+    )
+    .unwrap();
 
     // 1. 锁定规则（仅修改已有行时生效）
     let 锁定规则列表: Vec<_> = 表
@@ -815,6 +1026,12 @@ fn 生成删除事务(已分析: &已分析架构, 表: &表定义, 输出: &mut
         主键.类型.rust类型名()
     )
     .unwrap();
+    let 完整路径 = 转义Rust字符串(&表.完整路径());
+    writeln!(
+        输出,
+        "    let __user = __sheetdb_check_perm(ctx, \"{完整路径}\", \"删除\")?;"
+    )
+    .unwrap();
     writeln!(
         输出,
         "    let Some(prev) = ctx.db.{访问器名}().{}().find({}.clone()) else {{",
@@ -909,6 +1126,7 @@ fn 输出表达式代码(
                 format!("{行变量名}.{列名}")
             }
         }
+        表达式::用户属性(属性名) => format!("__user.{属性名}.clone()"),
         表达式::旧行列(列名) => {
             let 变量 = 旧行变量名.unwrap_or(行变量名);
             let 类型 = 当前表.查找列(列名).map(|列| 列.类型);

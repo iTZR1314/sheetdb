@@ -162,6 +162,18 @@ impl GridCraft客户端 {
         Ok(())
     }
 
+    /// 打开本地原生工作簿（用于 `.sdb` 解包后的样式/图表/自由区秒开恢复）。
+    pub fn 打开本地工作簿(&mut self, 路径: &str) -> Result<()> {
+        self.发送请求("app.open", json!({ "path": 路径 }))?;
+        Ok(())
+    }
+
+    /// 将当前工作簿保存为本地 `.xlsx`（用于打包回写进 `.sdb` 专属工作台文件）。
+    pub fn 保存本地工作簿(&mut self, 路径: &str) -> Result<()> {
+        self.发送请求("app.save", json!({ "path": 路径 }))?;
+        Ok(())
+    }
+
     /// 确保名为 `工作表名` 的受管工作表存在；若不存在则自动创建。
     pub fn 确保工作表存在(&mut self, 工作表名: &str) -> Result<()> {
         let 摘要 = self.检查工作簿()?;

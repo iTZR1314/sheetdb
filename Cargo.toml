@@ -6,6 +6,7 @@ members = [
     "crates/sheetdb-compiler",
     "crates/sheetdb-sync",
     "apps/sheetdb-cli",
+    "apps/sheetdb-auth",
 ]
 exclude = ["gridcraft"]
 

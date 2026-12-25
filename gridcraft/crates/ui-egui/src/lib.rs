@@ -61,6 +61,8 @@ pub mod printing;
 pub mod quick_analysis;
 pub mod ribbon;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod sheetdb_admin;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sheetdb_ui;
 pub mod selection_glide;
 mod sparkcache;

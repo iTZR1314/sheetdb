@@ -3478,6 +3478,7 @@ dependencies = [
  "gridcraft-xlsx",
  "image",
  "log",
+ "rfd",
  "serde",
  "serde_json",
  "sheetdb-compiler",

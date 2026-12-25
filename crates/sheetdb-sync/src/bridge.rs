@@ -12,7 +12,8 @@ use sheetdb_ir::{
 };
 
 use crate::gridcraft::{GridCraft客户端, 列索引转字母};
-use crate::spacetimedb::{Spacetime客户端, json值转单元格文本};
+use crate::spacetimedb::{Spacetime客户端, json值转单元格文本, 用户权限快照};
+use crate::ws::订阅推送消息;
 use crate::绑定表状态;
 
 /// 单轮同步产生的可读事件，供 CLI 日志或 UI 状态栏展示。
@@ -50,6 +51,261 @@ impl 同步桥 {
             已同步矩阵: HashMap::new(),
             错误行集合: HashSet::new(),
         }
+    }
+
+    /// 按用户权限过滤出当前账号可见的受管表子集（无查看权限的域/区/表不下发到桌面端）。
+    pub fn 按权限过滤架构(架构: &工作簿架构, 权限: &用户权限快照) -> 工作簿架构 {
+        工作簿架构 {
+            模块名: 架构.模块名.clone(),
+            表列表: 架构
+                .表列表
+                .iter()
+                .filter(|表| 权限.可查看路径(&表.完整路径()))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// 对「仅可读、不可写」的受管表施加整表只读锁定（浅灰底 + 禁止手工输入），避免误编辑。
+    pub fn 锁定只读受管表(&mut self, 权限: &用户权限快照) -> Result<()> {
+        for 表 in &self.架构.表列表 {
+            if 表.列列表.is_empty() || 权限.可写路径(&表.完整路径()) {
+                continue;
+            }
+            let 末列字母 = 列索引转字母(表.列列表.len() - 1);
+            let 数据全区 = format!("A2:{末列字母}200");
+            self.表格端.设置区域样式(
+                &表.表名,
+                &数据全区,
+                Some("#F2F4F7"),
+                Some("#667085"),
+                None,
+            )?;
+            self.表格端.设置禁止手工输入(&表.表名, &数据全区)?;
+        }
+        Ok(())
+    }
+
+    /// 生成当前所有可见受管表的 SpacetimeDB WebSocket 订阅 SQL 列表。
+    pub fn 生成订阅查询列表(&self) -> Vec<String> {
+        self.架构
+            .表列表
+            .iter()
+            .map(|表| format!("SELECT * FROM {}", 转蛇形命名(&表.表名)))
+            .collect()
+    }
+
+    /// 导出当前所有受管表的内存快照，供持久化到本地缓存文件。
+    pub fn 导出缓存矩阵(&self) -> HashMap<String, Vec<Vec<String>>> {
+        self.已同步矩阵.clone()
+    }
+
+    /// 从 `.sdb` 解包出的原生工作簿恢复全部用户样式、列宽、图表与 `#` 自由表，并加载文本快照用于增量差分。
+    pub fn 从工作簿快照恢复(
+        &mut self,
+        工作簿路径: &str,
+        缓存矩阵: &HashMap<String, Vec<Vec<String>>>,
+    ) -> Result<()> {
+        self.表格端.打开本地工作簿(工作簿路径)?;
+        self.已同步矩阵 = 缓存矩阵.clone();
+        Ok(())
+    }
+
+    /// 将当前完整工作簿（含样式、列宽、图表与 `#` 自由表）导出为临时 `.xlsx` 供打包进 `.sdb`。
+    pub fn 导出当前工作簿到路径(&mut self, 路径: &str) -> Result<()> {
+        self.表格端.保存本地工作簿(路径)
+    }
+
+    /// 启动时先从本地磁盘缓存瞬间渲染表格与双区样式（<50ms 秒开），无需干等网络。
+    pub fn 从本地缓存初始化(&mut self, 缓存矩阵: &HashMap<String, Vec<Vec<String>>>) -> Result<()> {
+        let 表克隆列表 = self.架构.表列表.clone();
+        for 表 in &表克隆列表 {
+            self.表格端.确保工作表存在(&表.表名)?;
+            let 行列表 = 缓存矩阵.get(&表.表名).cloned().unwrap_or_default();
+            self.写入单表差异(表, 行列表, true)?;
+        }
+        let 受管表名列表: Vec<&str> = self.架构.表列表.iter().map(|表| 表.表名.as_str()).collect();
+        self.表格端.清理空白默认工作表("Sheet1", &受管表名列表)?;
+        self.自动配置双区视觉样式()?;
+        self.自动配置下拉验证()?;
+        if let Some(首表) = self.架构.表列表.first() {
+            let _ = self.表格端.激活工作表(&首表.表名);
+        }
+        Ok(())
+    }
+
+    /// 应用 SpacetimeDB WebSocket 主动推回的 `InitialSubscription` 或 `TransactionUpdateLight` 单行增量，
+    /// 仅对发生变化的单元格执行精准写入（零全表 HTTP 轮询）。
+    pub fn 应用推送增量(&mut self, 消息: &订阅推送消息) -> Result<Vec<同步事件>> {
+        let mut 事件列表 = Vec::new();
+        let (是初始, 表更新列表) = match 消息 {
+            订阅推送消息::初始快照(列表) => (true, 列表),
+            订阅推送消息::事务增量(列表) => (false, 列表),
+        };
+        let mut 首次需要初始化样式 = false;
+
+        for 更新 in 表更新列表 {
+            let Some(表) = self
+                .架构
+                .表列表
+                .iter()
+                .find(|t| 转蛇形命名(&t.表名) == 更新.表名 || t.表名 == 更新.表名)
+                .cloned()
+            else {
+                continue;
+            };
+            let 主键索引 = 表
+                .列列表
+                .iter()
+                .position(|c| matches!(c.角色, 列角色::主键 | 列角色::自增主键))
+                .unwrap_or(0);
+
+            if !self.已同步矩阵.contains_key(&表.表名) {
+                self.表格端.确保工作表存在(&表.表名)?;
+                首次需要初始化样式 = true;
+            }
+
+            let mut 矩阵 = if 是初始 {
+                Vec::new()
+            } else {
+                self.已同步矩阵.get(&表.表名).cloned().unwrap_or_default()
+            };
+
+            if !是初始 {
+                // 先按主键删除 deletes 中的旧行
+                let 待删主键: HashSet<String> = 更新
+                    .删除行列表
+                    .iter()
+                    .map(|行| 对齐推送行(&表, 行))
+                    .filter_map(|行| 行.get(主键索引).cloned())
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                if !待删主键.is_empty() {
+                    矩阵.retain(|行| {
+                        行.get(主键索引)
+                            .is_none_or(|k| !待删主键.contains(k))
+                    });
+                }
+            }
+
+            // 再按主键原位替换或追加 inserts 中的新行
+            for 原始行 in &更新.插入行列表 {
+                let 新行 = 对齐推送行(&表, 原始行);
+                let 新主键 = 新行.get(主键索引).cloned().unwrap_or_default();
+                if let Some(已有位置) = 矩阵
+                    .iter()
+                    .position(|r| r.get(主键索引).is_some_and(|k| k == &新主键))
+                {
+                    矩阵[已有位置] = 新行;
+                } else {
+                    矩阵.push(新行);
+                }
+            }
+
+            if self.写入单表差异(&表, 矩阵.clone(), 是初始 || 首次需要初始化样式)? {
+                事件列表.push(同步事件::下行更新 {
+                    表名: 表.表名.clone(),
+                    行数: 矩阵.len(),
+                });
+            }
+        }
+
+        if 首次需要初始化样式 {
+            let 受管表名列表: Vec<&str> = self.架构.表列表.iter().map(|表| 表.表名.as_str()).collect();
+            self.表格端.清理空白默认工作表("Sheet1", &受管表名列表)?;
+            self.自动配置双区视觉样式()?;
+            self.自动配置下拉验证()?;
+            if let Some(首表) = self.架构.表列表.first() {
+                let _ = self.表格端.激活工作表(&首表.表名);
+            }
+        }
+
+        Ok(事件列表)
+    }
+
+    /// WebSocket 推送模式下的本地编辑提交：仅检测用户本地改动并调用 Reducer；
+    /// 提交成功后由服务端 WebSocket 毫秒级推送回新值，被拒绝时原地恢复本地缓存并标红挂批注。
+    pub fn 仅提交本地编辑(&mut self) -> Result<Vec<同步事件>> {
+        let 事件列表 = self.检测并提交本地编辑()?;
+        for 事件 in &事件列表 {
+            match 事件 {
+                同步事件::上行提交成功 { 表名, 行号 } | 同步事件::上行删除成功 { 表名, 行号 } => {
+                    if self.错误行集合.remove(&(表名.clone(), *行号)) {
+                        if let Some(表) = self.架构.查找表(表名) {
+                            let 自动列标记: Vec<bool> = 表
+                                .列列表
+                                .iter()
+                                .map(|列| 列.模式 != 列模式::输入 || 列.角色 == 列角色::自增主键)
+                                .collect();
+                            let _ = self.表格端.清除行错误标记(表名, *行号, &自动列标记);
+                        }
+                    }
+                }
+                同步事件::服务端拒绝 { 表名, 行号, 原因 } => {
+                    if let Some(表) = self.架构.查找表(表名).cloned() {
+                        // 从本地已同步快照恢复该行，再标红挂批注
+                        let 偏移 = row_offset(*行号);
+                        if let Some(快照行) = self.已同步矩阵.get(表名).and_then(|m| m.get(偏移)) {
+                            for (列号, 文本) in 快照行.iter().enumerate() {
+                                let 地址 = format!("{}{}", 列索引转字母(列号), 行号);
+                                let _ = self.表格端.写入单元格(表名, &地址, 文本);
+                            }
+                        } else {
+                            for 列号 in 0..表.列列表.len() {
+                                let 地址 = format!("{}{}", 列索引转字母(列号), 行号);
+                                let _ = self.表格端.写入单元格(表名, &地址, "");
+                            }
+                        }
+                        self.错误行集合.insert((表名.clone(), *行号));
+                        let _ = self.表格端.标记行错误(表名, *行号, 表.列列表.len(), 原因);
+                    }
+                }
+                同步事件::下行更新 { .. } => {}
+            }
+        }
+        Ok(事件列表)
+    }
+
+    fn 写入单表差异(
+        &mut self,
+        表: &表定义,
+        新矩阵: Vec<Vec<String>>,
+        写表头: bool,
+    ) -> Result<bool> {
+        let 旧矩阵 = self.已同步矩阵.get(&表.表名);
+        let 无变化 = !写表头 && 旧矩阵 == Some(&新矩阵);
+        if 无变化 {
+            return Ok(false);
+        }
+        if 写表头 {
+            for (列号, 列) in 表.列列表.iter().enumerate() {
+                let 地址 = format!("{}1", 列索引转字母(列号));
+                self.表格端.写入单元格(&表.表名, &地址, &列.列名)?;
+            }
+        }
+        for (行偏移, 行数据) in 新矩阵.iter().enumerate() {
+            let 旧行 = 旧矩阵.and_then(|m| m.get(行偏移));
+            let 表格行号 = 行偏移 + 2;
+            for (列号, 文本) in 行数据.iter().enumerate() {
+                let 旧文本 = 旧行.and_then(|r| r.get(列号)).map(String::as_str);
+                if 旧文本 != Some(文本.as_str()) {
+                    let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
+                    self.表格端.写入单元格(&表.表名, &地址, 文本)?;
+                }
+            }
+        }
+        let 旧行数 = 旧矩阵.map_or(0, Vec::len);
+        if 旧行数 > 新矩阵.len() {
+            for 清理偏移 in 新矩阵.len()..旧行数 {
+                let 表格行号 = 清理偏移 + 2;
+                for 列号 in 0..表.列列表.len() {
+                    let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
+                    self.表格端.写入单元格(&表.表名, &地址, "")?;
+                }
+            }
+        }
+        self.已同步矩阵.insert(表.表名.clone(), 新矩阵);
+        Ok(true)
     }
 
     /// 首次连接时初始化所有受管工作表、拉取全量服务端数据、配置视觉分区样式与外键/枚举下拉框。
@@ -961,6 +1217,27 @@ pub fn 规范化第二行公式(公式: &str, 表头行: &[String]) -> String {
         i += 1;
     }
     结果
+}
+
+fn row_offset(表格行号: usize) -> usize {
+    表格行号.saturating_sub(2)
+}
+
+fn 对齐推送行(表: &表定义, 原始行: &Value) -> Vec<String> {
+    match 原始行 {
+        Value::Object(映射) => 表
+            .列列表
+            .iter()
+            .map(|列| 映射.get(&列.列名).map(json值转单元格文本).unwrap_or_default())
+            .collect(),
+        Value::Array(数组) => 表
+            .列列表
+            .iter()
+            .enumerate()
+            .map(|(i, _)| 数组.get(i).map(json值转单元格文本).unwrap_or_default())
+            .collect(),
+        _ => vec![String::new(); 表.列列表.len()],
+    }
 }
 
 fn 字母转列索引(字母: &str) -> Option<usize> {

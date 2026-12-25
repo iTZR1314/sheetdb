@@ -54,6 +54,7 @@ craft-control = { workspace = true, features = ["agents"] }
 sys-locale = { workspace = true }
 # Built-in SheetDB SpacetimeDB live sync engine (native desktop only).
 anyhow = "1"
+rfd = { workspace = true }
 sheetdb-compiler = { workspace = true }
 sheetdb-ir = { workspace = true }
 sheetdb-sync = { workspace = true }
