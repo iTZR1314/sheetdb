@@ -18,7 +18,7 @@ use sheetdb_ir::{列定义, 列模式, 列类型, 列角色, 分析架构, 架�
 use sheetdb_sync::{
     GridCraft客户端, SDB格式版本, Spacetime客户端, Spacetime订阅流, 写入工作台文件, 保存库缓存,
     保存登录会话, 加载库缓存, 加载登录会话, 同步事件, 同步桥, 工作台文件, 权限策略行, 本地库缓存,
-    本地登录会话, 清除登录会话, 用户成员行, 用户权限快照, 注册账号到认证服务, 登录会话,
+    本地登录会话, 清除登录会话, 申请匿名身份, 用户成员行, 用户权限快照, 注册账号到认证服务, 登录会话,
     登录认证服务, 编码工作簿文件, 表格传输通道, 解包工作簿到临时路径, 读取工作台文件,
     默认工作台路径,
 };
@@ -34,6 +34,8 @@ const DEFAULT_SERVER_URL: &str = "http://100.78.159.43:32100";
 const DEFAULT_AUTH_URL: &str = "http://100.78.159.43:32101";
 const DEFAULT_ADMIN_KEY: &str = "sheetdb-admin-2026";
 const DEFAULT_DATABASE: &str = "parkwise";
+const PARKWISE_PROD_URL: &str = "https://yz.furong.org";
+const PARKWISE_PROD_DB: &str = "yizu-server-yz18m";
 const DEFAULT_USERNAME: &str = "admin";
 const DEFAULT_PASSWORD: &str = "123456";
 const DEFAULT_REMOTE_HOST: &str = "zhoumaosen@100.78.159.43";
@@ -184,6 +186,15 @@ impl SheetDbUi {
     }
 
     pub fn can_publish_schema(&self) -> bool {
+        let is_external_readonly = self.active_schema.as_ref().is_some_and(|s| {
+            !s.表列表.is_empty()
+                && s.表列表
+                    .iter()
+                    .all(|t| t.列列表.iter().all(|c| c.模式 != 列模式::输入))
+        });
+        if is_external_readonly {
+            return false;
+        }
         self.current_user.as_ref().is_none_or(用户权限快照::可发布结构)
     }
 
@@ -470,8 +481,22 @@ fn resolve_session(cfg: &WorkerConfig) -> anyhow::Result<Option<登录会话>> {
             token: saved.token.clone(),
         }));
     }
-    if !cfg.auth_url.is_empty() && !cfg.username.is_empty() {
-        let sess = 登录认证服务(&cfg.auth_url, &cfg.username, &cfg.password)?;
+    if !cfg.username.is_empty() {
+        let sess = if !cfg.auth_url.is_empty() {
+            登录认证服务(&cfg.auth_url, &cfg.username, &cfg.password)?
+        } else {
+            // 认证服务留空：采用原生 SpacetimeDB 身份 + 库内 `login_with_password` 登录（适配 ParkWise 生产库）
+            let (identity, token) = 申请匿名身份(&cfg.server_url)?;
+            let login_client = Spacetime客户端::新建(&cfg.server_url, &cfg.database, Some(token.clone()));
+            login_client.调用库内账密登录(&cfg.username, &cfg.password)?;
+            登录会话 {
+                账号: cfg.username.clone(),
+                姓名: cfg.username.clone(),
+                部门: String::new(),
+                identity,
+                token,
+            }
+        };
         if cfg.auto_login {
             let _ = 保存登录会话(&本地登录会话 {
                 server_url: cfg.server_url.clone(),
@@ -517,7 +542,7 @@ fn run_worker(
         }
     };
 
-    let perm = if let Some(ref s) = session {
+    let mut perm = if let Some(ref s) = session {
         match client.查询当前用户权限(&s.identity) {
             Ok(p) => p,
             Err(err) => {
@@ -528,6 +553,13 @@ fn run_worker(
     } else {
         用户权限快照::default()
     };
+    if !perm.启用鉴权 {
+        if let Some(ref s) = session {
+            perm.账号 = s.账号.clone();
+            perm.姓名 = s.姓名.clone();
+            perm.角色 = "只读联动".to_string();
+        }
+    }
 
     let visible_schema = 同步桥::按权限过滤架构(&full_schema, &perm);
     let table_count = visible_schema.表列表.len();
@@ -1536,7 +1568,11 @@ fn dialog_body(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.end_row();
 
         ui.label("认证服务：");
-        ui.add(egui::TextEdit::singleline(&mut app.sheetdb.config.auth_url).desired_width(290.0));
+        ui.add(
+            egui::TextEdit::singleline(&mut app.sheetdb.config.auth_url)
+                .hint_text("留空则直连库内 login_with_password（如 ParkWise 生产库）")
+                .desired_width(290.0),
+        );
         ui.end_row();
 
         ui.label("数据库名：");
@@ -1554,9 +1590,26 @@ fn dialog_body(app: &mut SheetApp, ui: &mut Ui, ctx: &egui::Context) {
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("快捷测试账号：").small());
+        ui.label(RichText::new("直连生产：").small());
+        if ui
+            .small_button("ParkWise 生产库 (yz.furong.org)")
+            .on_hover_text("直连真实 ParkWise SpacetimeDB，使用您的 ParkWise 员工账号密码登录并实时订阅 5 大域视图")
+            .clicked()
+        {
+            app.sheetdb.config.server_url = PARKWISE_PROD_URL.to_string();
+            app.sheetdb.config.auth_url.clear();
+            app.sheetdb.config.database = PARKWISE_PROD_DB.to_string();
+            app.sheetdb.config.username.clear();
+            app.sheetdb.config.password.clear();
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("测试环境：").small());
         for (user, label) in [("admin", "admin(管理员)"), ("zhaoshang", "zhaoshang(招商经理)"), ("caiwu", "caiwu(财务专员)")] {
             if ui.small_button(label).clicked() {
+                app.sheetdb.config.server_url = DEFAULT_SERVER_URL.to_string();
+                app.sheetdb.config.auth_url = DEFAULT_AUTH_URL.to_string();
+                app.sheetdb.config.database = DEFAULT_DATABASE.to_string();
                 app.sheetdb.config.username = user.to_string();
                 app.sheetdb.config.password = "123456".to_string();
             }

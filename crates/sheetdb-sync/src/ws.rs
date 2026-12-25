@@ -4,12 +4,12 @@
 //! 单行增量 Delta（`deletes` / `inserts`），彻底告别全表 HTTP 轮询。
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::net::{传输流, 连接地址};
 use crate::spacetimedb::百分号编码;
 
 /// 单张表在一次 WebSocket 推送中的增量变更。
@@ -27,9 +27,9 @@ pub enum 订阅推送消息 {
     事务增量(Vec<表增量更新>),
 }
 
-/// SpacetimeDB 原生 WebSocket 长连接订阅流。
+/// SpacetimeDB 原生 WebSocket 长连接订阅流（自动支持 `ws://` 与 `wss://`）。
 pub struct Spacetime订阅流 {
-    流: TcpStream,
+    流: 传输流,
     缓冲: Vec<u8>,
 }
 
@@ -41,18 +41,8 @@ impl Spacetime订阅流 {
         认证令牌: Option<&str>,
         查询列表: &[String],
     ) -> Result<Self> {
-        let 去掉协议 = 服务地址
-            .trim()
-            .strip_prefix("http://")
-            .or_else(|| 服务地址.trim().strip_prefix("https://"))
-            .or_else(|| 服务地址.trim().strip_prefix("ws://"))
-            .or_else(|| 服务地址.trim().strip_prefix("wss://"))
-            .unwrap_or(服务地址.trim());
-        let 主机端口 = 去掉协议.split('/').next().unwrap_or(去掉协议);
-
-        let mut 流 = TcpStream::connect(主机端口)
-            .with_context(|| format!("无法建立 SpacetimeDB WebSocket 连接到 {主机端口}"))?;
-        流.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let (mut 流, 主机端口) = 连接地址(服务地址)?;
+        流.设置读超时(Some(Duration::from_secs(10)))?;
 
         let 握手键 = 生成随机Ws密钥();
         let 编码库名 = 百分号编码(库名);
@@ -124,7 +114,7 @@ impl Spacetime订阅流 {
     }
 
     fn 读取文本帧(&mut self, 超时: Duration) -> Result<Option<String>> {
-        self.流.set_read_timeout(Some(超时))?;
+        self.流.设置读超时(Some(超时))?;
         loop {
             let Some(前两字节) = self.读取定长(2, true)? else {
                 return Ok(None);

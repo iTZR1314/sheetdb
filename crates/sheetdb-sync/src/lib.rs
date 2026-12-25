@@ -5,6 +5,7 @@
 pub mod bridge;
 pub mod cache;
 pub mod gridcraft;
+pub mod net;
 pub mod sdb;
 pub mod spacetimedb;
 pub mod ws;
@@ -27,7 +28,7 @@ pub use sdb::{
 };
 pub use spacetimedb::{
     Spacetime客户端, json值转单元格文本, 权限策略行, 权限策略项, 权限路径匹配, 用户成员行,
-    用户权限快照, 注册账号到认证服务, 登录会话, 登录认证服务, 百分号编码, 表快照,
+    用户权限快照, 注册账号到认证服务, 申请匿名身份, 登录会话, 登录认证服务, 百分号编码, 表快照,
 };
 pub use ws::{Spacetime订阅流, 订阅推送消息, 表增量更新};
 

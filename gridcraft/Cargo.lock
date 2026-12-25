@@ -6517,6 +6517,8 @@ name = "sheetdb-sync"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sheetdb-ir",

@@ -1,11 +1,13 @@
 //! SpacetimeDB 2.x 零依赖 HTTP/1.1 客户端：支持中文表名 SQL 查询与中文 Reducer 事务调用。
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use sheetdb_ir::{列定义, 列模式, 列类型, 列角色, 工作簿架构, 表定义};
+
+use crate::net::连接地址;
 
 /// 单次 SQL 查询返回的表快照。
 #[derive(Debug, Clone, PartialEq)]
@@ -14,10 +16,10 @@ pub struct 表快照 {
     pub 行列表: Vec<Vec<Value>>,
 }
 
-/// SpacetimeDB 2.x HTTP/1.1 客户端。
+/// SpacetimeDB 2.x HTTP/1.1 客户端（同时支持 `http://` 与 `https://`）。
 #[derive(Debug, Clone)]
 pub struct Spacetime客户端 {
-    主机端口: String,
+    服务地址: String,
     库名: String,
     认证令牌: Option<String>,
 }
@@ -57,22 +59,23 @@ impl Sql可选名 {
 
 impl Spacetime客户端 {
     pub fn 新建(服务地址: impl Into<String>, 库名: impl Into<String>, 认证令牌: Option<String>) -> Self {
-        let 原始 = 服务地址.into();
-        let 去协议 = 原始
-            .trim()
-            .trim_end_matches('/')
-            .strip_prefix("http://")
-            .unwrap_or_else(|| 原始.trim().trim_end_matches('/'));
-        let 主机端口 = if 去协议.contains(':') {
-            去协议.to_string()
-        } else {
-            format!("{去协议}:80")
-        };
         Self {
-            主机端口,
+            服务地址: 服务地址.into().trim().trim_end_matches('/').to_string(),
             库名: 库名.into(),
             认证令牌,
         }
+    }
+
+    /// 调用目标库内置的 `login_with_password(account, password, true)` 事务（适配 ParkWise 生产库直连登录）。
+    pub fn 调用库内账密登录(&self, 账号: &str, 密码: &str) -> Result<()> {
+        self.调用事务(
+            "login_with_password",
+            &[
+                Value::String(账号.to_string()),
+                Value::String(密码.to_string()),
+                Value::Bool(true),
+            ],
+        )
     }
 
     /// 检测服务端 `/v1/ping` 是否可达。
@@ -116,28 +119,122 @@ impl Spacetime客户端 {
         })
     }
 
-    /// 从服务端内置 `_sheetdb_meta` 表零配置拉取完整的 `工作簿架构`。
-    pub fn 拉取服务端架构(&self) -> Result<sheetdb_ir::工作簿架构> {
-        let 快照 = self.查询全表("_sheetdb_meta")?;
-        let 键位 = 快照
-            .列名列表
-            .iter()
-            .position(|列| 列 == "key")
-            .unwrap_or(0);
-        let 值位 = 快照
-            .列名列表
-            .iter()
-            .position(|列| 列 == "value")
-            .unwrap_or(1);
+    /// 从服务端拉取完整的 `工作簿架构`：
+    /// - 优先读取 SheetDB 内置 `_sheetdb_meta` 表；
+    /// - 若目标库是外部原生 SpacetimeDB（如真实 ParkWise `yizu-server-yz18m`），自动通过 `/schema?version=9`
+    ///   发现并映射其 `my_*` 权限视图或公开表，实现零改动直连联动！
+    pub fn 拉取服务端架构(&self) -> Result<工作簿架构> {
+        if let Ok(快照) = self.查询全表("_sheetdb_meta") {
+            let 键位 = 快照.列名列表.iter().position(|列| 列 == "key").unwrap_or(0);
+            let 值位 = 快照.列名列表.iter().position(|列| 列 == "value").unwrap_or(1);
+            if let Some(架构文本) = 快照
+                .行列表
+                .iter()
+                .find(|行| 行.get(键位).and_then(Value::as_str) == Some("schema_json"))
+                .and_then(|行| 行.get(值位).and_then(Value::as_str))
+            {
+                return serde_json::from_str(架构文本)
+                    .context("解析服务端 `_sheetdb_meta` 中的工作簿架构 JSON 失败");
+            }
+        }
+        self.拉取外部原生架构()
+    }
 
-        let 架构文本 = 快照
-            .行列表
-            .iter()
-            .find(|行| 行.get(键位).and_then(Value::as_str) == Some("schema_json"))
-            .and_then(|行| 行.get(值位).and_then(Value::as_str))
-            .context("服务端 `_sheetdb_meta` 中未找到 `schema_json`（请使用最新版 sheetdb deploy 发布）")?;
+    /// 兼容任意非 SheetDB 编译的原生 SpacetimeDB 2.x 数据库：通过 `/v1/database/<db>/schema?version=9`
+    /// 自动发现其视图与公开表（对 ParkWise 自动按 5 大业务域分组为只读实时联动表）。
+    fn 拉取外部原生架构(&self) -> Result<工作簿架构> {
+        let 路径 = format!("/v1/database/{}/schema?version=9", 百分号编码(&self.库名));
+        let (状态码, 正文) = self.发送请求("GET", &路径, None, "")?;
+        if 状态码 != 200 {
+            bail!("拉取原生 SpacetimeDB 架构失败（HTTP {状态码}）：{}", 正文.trim());
+        }
+        let 根: Value = serde_json::from_str(&正文).context("解析 SpacetimeDB /schema JSON 失败")?;
+        let 类型池 = 根
+            .get("typespace")
+            .and_then(|t| t.get("types"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
 
-        serde_json::from_str(架构文本).context("解析服务端 `_sheetdb_meta` 中的工作簿架构 JSON 失败")
+        // 收集所有 misc_exports[*].View 视图定义
+        let mut 视图映射: std::collections::HashMap<String, Vec<列定义>> = std::collections::HashMap::new();
+        if let Some(导出组) = 根.get("misc_exports").and_then(Value::as_array) {
+            for 项 in 导出组 {
+                let Some(视图) = 项.get("View") else { continue };
+                let Some(视图名) = 视图.get("name").and_then(Value::as_str) else { continue };
+                let 引用号 = 视图
+                    .get("return_type")
+                    .and_then(|r| r.get("Array"))
+                    .and_then(|a| a.get("Ref"))
+                    .and_then(Value::as_u64);
+                let Some(idx) = 引用号.map(|n| n as usize) else { continue };
+                let 列列表 = 提取原生列定义(&类型池, idx);
+                if !列列表.is_empty() {
+                    视图映射.insert(视图名.to_string(), 列列表);
+                }
+            }
+        }
+
+        // ParkWise 生产库精选核心业务视图 → 自动归入 5 大域（只读安全联动，不误改线上库）
+        const PARKWISE_核心视图: &[(&str, &str, &str)] = &[
+            ("资产房源", "厂房宿舍", "my_parks"),
+            ("资产房源", "厂房宿舍", "my_factories"),
+            ("资产房源", "厂房宿舍", "my_factory_floors"),
+            ("资产房源", "厂房宿舍", "my_dormitories"),
+            ("资产房源", "厂房宿舍", "my_dormitory_floors"),
+            ("招商租赁", "合同租户", "my_rental_tenants"),
+            ("招商租赁", "合同租户", "my_tenant_profiles"),
+            ("招商租赁", "合同租户", "my_deposit_entries"),
+            ("招商租赁", "合同租户", "my_contract_change_requests"),
+            ("财务账单", "收支账单", "my_finances"),
+            ("财务账单", "收支账单", "my_amount_bills"),
+            ("财务账单", "收支账单", "my_ele_bills"),
+            ("财务账单", "收支账单", "my_water_bills"),
+            ("财务账单", "收支账单", "my_service_bills"),
+            ("物业维保", "报修巡检", "my_repair_orders"),
+            ("人事薪资", "考勤发薪", "my_employees"),
+            ("人事薪资", "考勤发薪", "my_attendances"),
+            ("人事薪资", "考勤发薪", "my_payroll_lines"),
+        ];
+
+        let mut 表列表: Vec<表定义> = PARKWISE_核心视图
+            .iter()
+            .filter_map(|(域, 区, 视图名)| {
+                let 列列表 = 视图映射.get(*视图名)?.clone();
+                Some(表定义 {
+                    域: Some((*域).to_string()),
+                    区: Some((*区).to_string()),
+                    表名: (*视图名).to_string(),
+                    列列表,
+                    规则列表: Vec::new(),
+                })
+            })
+            .collect();
+
+        // 若不是 ParkWise（未命中上述视图），则通用接管前 20 个 my_* 视图或公开表
+        if 表列表.is_empty() {
+            let mut 视图名列表: Vec<String> = 视图映射.keys().cloned().collect();
+            视图名列表.sort();
+            for 视图名 in 视图名列表.into_iter().take(20) {
+                if let Some(列列表) = 视图映射.remove(&视图名) {
+                    表列表.push(表定义 {
+                        域: Some("原生视图".to_string()),
+                        区: Some(self.库名.clone()),
+                        表名: 视图名,
+                        列列表,
+                        规则列表: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if 表列表.is_empty() {
+            bail!("目标 SpacetimeDB 库 `{}` 中未发现可订阅的视图或受管表", self.库名);
+        }
+        Ok(工作簿架构 {
+            模块名: self.库名.clone(),
+            表列表,
+        })
     }
 
     /// 调用服务端 Reducer（支持中文 Reducer 名，参数为 JSON 数组）。
@@ -162,12 +259,10 @@ impl Spacetime客户端 {
         内容类型: Option<&str>,
         正文: &str,
     ) -> Result<(u16, String)> {
-        let mut 流 = TcpStream::connect(&self.主机端口)
-            .with_context(|| format!("无法连接 SpacetimeDB 服务 {}", self.主机端口))?;
+        let (mut 流, 主机头) = 连接地址(&self.服务地址)?;
 
         let mut 报文 = format!(
-            "{方法} {路径} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            self.主机端口,
+            "{方法} {路径} HTTP/1.1\r\nHost: {主机头}\r\nConnection: close\r\nContent-Length: {}\r\n",
             正文.len()
         );
         if let Some(类型) = 内容类型 {
@@ -310,19 +405,82 @@ pub fn 权限路径匹配(模式: &str, 目标: &str) -> bool {
     false
 }
 
+/// 向任意 SpacetimeDB 2.x 服务端 `/v1/identity` 申请一对真实 ES256 Identity 与 Token（支持 http/https）。
+pub fn 申请匿名身份(服务地址: &str) -> Result<(String, String)> {
+    let (mut 流, 主机头) = 连接地址(服务地址)?;
+    let 报文 = format!(
+        "POST /v1/identity HTTP/1.1\r\nHost: {主机头}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    流.write_all(报文.as_bytes())?;
+    流.flush()?;
+    let mut 响应字节 = Vec::new();
+    流.read_to_end(&mut 响应字节)?;
+    let (状态码, 响应正文) = 解析Http响应(&响应字节)?;
+    if 状态码 != 200 {
+        bail!("申请 SpacetimeDB 身份失败（HTTP {状态码}）：{}", 响应正文.trim());
+    }
+    let 值: Value = serde_json::from_str(&响应正文)
+        .with_context(|| format!("解析 /v1/identity 响应失败：{响应正文}"))?;
+    let identity = 值.get("identity").and_then(Value::as_str).context("缺少 identity")?.to_string();
+    let token = 值.get("token").and_then(Value::as_str).context("缺少 token")?.to_string();
+    Ok((identity, token))
+}
+
+fn 提取原生列定义(类型池: &[Value], 类型索引: usize) -> Vec<列定义> {
+    let Some(元素列表) = 类型池
+        .get(类型索引)
+        .and_then(|t| t.get("Product"))
+        .and_then(|p| p.get("elements"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    元素列表
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, 元素)| {
+            let 列名 = 元素
+                .get("name")
+                .and_then(|n| n.get("some").or(Some(n)))
+                .and_then(Value::as_str)?
+                .to_string();
+            let 类型 = 解析代数类型(元素.get("algebraic_type"));
+            Some(列定义 {
+                列名,
+                类型,
+                角色: if idx == 0 { 列角色::主键 } else { 列角色::普通列 },
+                // 外部原生视图全部标记为只读快照列，绝不误发 upsert_* 修改线上生产库
+                模式: 列模式::快照,
+                公式: None,
+                备注: Some("外部原生 SpacetimeDB 实时只读视图".to_string()),
+            })
+        })
+        .collect()
+}
+
+fn 解析代数类型(代数类型: Option<&Value>) -> 列类型 {
+    let Some(obj) = 代数类型.and_then(Value::as_object) else {
+        return 列类型::字符串;
+    };
+    if obj.contains_key("Bool") {
+        列类型::布尔
+    } else if obj.contains_key("U8") || obj.contains_key("U16") || obj.contains_key("U32") || obj.contains_key("U64") {
+        列类型::无符号64
+    } else if obj.contains_key("I8") || obj.contains_key("I16") || obj.contains_key("I32") || obj.contains_key("I64") {
+        列类型::整数64
+    } else if obj.contains_key("F32") || obj.contains_key("F64") {
+        列类型::浮点64
+    } else {
+        列类型::字符串
+    }
+}
+
 /// 调用 `sheetdb-auth` `/auth/login` 完成账密校验并拿回真实 SpacetimeDB ES256 JWT。
 pub fn 登录认证服务(认证地址: &str, 账号: &str, 密码: &str) -> Result<登录会话> {
-    let 去掉协议 = 认证地址
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| 认证地址.trim().strip_prefix("https://"))
-        .unwrap_or(认证地址.trim());
-    let 主机端口 = 去掉协议.split('/').next().unwrap_or(去掉协议);
-    let mut 流 = TcpStream::connect(主机端口)
-        .with_context(|| format!("无法连接认证服务 {主机端口}"))?;
+    let (mut 流, 主机头) = 连接地址(认证地址)?;
     let 正文 = serde_json::json!({ "账号": 账号, "密码": 密码 }).to_string();
     let 报文 = format!(
-        "POST /auth/login HTTP/1.1\r\nHost: {主机端口}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
+        "POST /auth/login HTTP/1.1\r\nHost: {主机头}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
         正文.len()
     );
     流.write_all(报文.as_bytes())?;
@@ -439,14 +597,7 @@ pub fn 注册账号到认证服务(
     姓名: &str,
     部门: &str,
 ) -> Result<String> {
-    let 去掉协议 = 认证地址
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| 认证地址.trim().strip_prefix("https://"))
-        .unwrap_or(认证地址.trim());
-    let 主机端口 = 去掉协议.split('/').next().unwrap_or(去掉协议);
-    let mut 流 = TcpStream::connect(主机端口)
-        .with_context(|| format!("无法连接认证服务 {主机端口}"))?;
+    let (mut 流, 主机头) = 连接地址(认证地址)?;
     let 正文 = serde_json::json!({
         "账号": 账号,
         "密码": 密码,
@@ -455,7 +606,7 @@ pub fn 注册账号到认证服务(
     })
     .to_string();
     let 报文 = format!(
-        "POST /auth/register HTTP/1.1\r\nHost: {主机端口}\r\nContent-Type: application/json\r\nX-Admin-Key: {管理密钥}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
+        "POST /auth/register HTTP/1.1\r\nHost: {主机头}\r\nContent-Type: application/json\r\nX-Admin-Key: {管理密钥}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
         正文.len()
     );
     流.write_all(报文.as_bytes())?;
@@ -611,5 +762,27 @@ mod tests {
 
         let 分块 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n";
         assert_eq!(解析Http响应(分块).unwrap(), (200, "[]".into()));
+    }
+
+    #[test]
+    #[ignore]
+    fn 实测拉取_parkwise_生产库原生架构与wss握手() {
+        let 客户端 = Spacetime客户端::新建("https://yz.furong.org", "yizu-server-yz18m", None);
+        let 架构 = 客户端.拉取服务端架构().expect("拉取 ParkWise 生产库原生架构失败");
+        assert_eq!(架构.表列表.len(), 18, "应自动发现全部 18 张 ParkWise 核心业务视图");
+        assert!(架构.表列表.iter().any(|t| t.表名 == "my_parks" && t.域.as_deref() == Some("资产房源")));
+        assert!(架构.表列表.iter().any(|t| t.表名 == "my_amount_bills" && t.域.as_deref() == Some("财务账单")));
+        let (_id, token) = 申请匿名身份("https://yz.furong.org").expect("申请匿名身份失败");
+        let mut ws = crate::ws::Spacetime订阅流::连接并订阅(
+            "https://yz.furong.org",
+            "yizu-server-yz18m",
+            Some(&token),
+            &["SELECT * FROM my_parks".to_string()],
+        )
+        .expect("WSS 握手订阅 ParkWise 生产库失败");
+        let 首帧 = ws
+            .拉取下一批增量(std::time::Duration::from_secs(5))
+            .expect("接收 WSS 初始快照失败");
+        assert!(首帧.is_some(), "应收到 InitialSubscription 帧");
     }
 }
