@@ -152,6 +152,28 @@ impl 同步桥 {
         Ok(())
     }
 
+    /// 启动连接后立即建齐所有受管工作表与表头并激活首表，确保左侧导航栏点击立即生效，无需干等大表首帧。
+    pub fn 预建所有受管工作表(&mut self) -> Result<()> {
+        let 已有工作表: HashSet<String> = self.表格端.列出工作表名()?.into_iter().collect();
+        let 表克隆列表 = self.架构.表列表.clone();
+        for 表 in &表克隆列表 {
+            if !已有工作表.contains(&表.表名) {
+                self.表格端.执行命令("home.insertSheet", serde_json::json!({ "name": 表.表名 }))?;
+            }
+            if !表.列列表.is_empty() {
+                let 表头: Vec<String> = 表.列列表.iter().map(|c| c.列名.clone()).collect();
+                self.表格端.批量写入区域(&表.表名, 1, &[表头])?;
+            }
+        }
+        let 受管表名列表: Vec<&str> = self.架构.表列表.iter().map(|表| 表.表名.as_str()).collect();
+        self.表格端.清理空白默认工作表("Sheet1", &受管表名列表)?;
+        self.自动配置双区视觉样式()?;
+        if let Some(首表) = self.架构.表列表.first() {
+            let _ = self.表格端.激活工作表(&首表.表名);
+        }
+        Ok(())
+    }
+
     /// 从 `.sdb` 解包出的原生工作簿恢复全部用户样式、列宽、图表与 `#` 自由表，并加载文本快照用于增量差分。
     pub fn 从工作簿快照恢复(
         &mut self,
@@ -330,31 +352,36 @@ impl 同步桥 {
             return Ok(false);
         }
         if 写表头 {
-            for (列号, 列) in 表.列列表.iter().enumerate() {
-                let 地址 = format!("{}1", 列索引转字母(列号));
-                self.表格端.写入单元格(&表.表名, &地址, &列.列名)?;
+            let mut 完整块 = Vec::with_capacity(新矩阵.len() + 1);
+            完整块.push(表.列列表.iter().map(|c| c.列名.clone()).collect());
+            完整块.extend(新矩阵.iter().cloned());
+            self.表格端.批量写入区域(&表.表名, 1, &完整块)?;
+        } else {
+            // 统计差异单元格数量：少量改动逐格精准写，大批量改动直接整块 range.setValues
+            let mut 差异列表: Vec<(usize, usize, &str)> = Vec::new();
+            for (行偏移, 行数据) in 新矩阵.iter().enumerate() {
+                let 旧行 = 旧矩阵.and_then(|m| m.get(行偏移));
+                for (列号, 文本) in 行数据.iter().enumerate() {
+                    let 旧文本 = 旧行.and_then(|r| r.get(列号)).map(String::as_str);
+                    if 旧文本 != Some(文本.as_str()) {
+                        差异列表.push((行偏移 + 2, 列号, 文本.as_str()));
+                    }
+                }
             }
-        }
-        for (行偏移, 行数据) in 新矩阵.iter().enumerate() {
-            let 旧行 = 旧矩阵.and_then(|m| m.get(行偏移));
-            let 表格行号 = 行偏移 + 2;
-            for (列号, 文本) in 行数据.iter().enumerate() {
-                let 旧文本 = 旧行.and_then(|r| r.get(列号)).map(String::as_str);
-                if 旧文本 != Some(文本.as_str()) {
+            if 差异列表.len() <= 24 {
+                for (表格行号, 列号, 文本) in 差异列表 {
                     let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
                     self.表格端.写入单元格(&表.表名, &地址, 文本)?;
                 }
+            } else {
+                self.表格端.批量写入区域(&表.表名, 2, &新矩阵)?;
             }
         }
         let 旧行数 = 旧矩阵.map_or(0, Vec::len);
         if 旧行数 > 新矩阵.len() {
-            for 清理偏移 in 新矩阵.len()..旧行数 {
-                let 表格行号 = 清理偏移 + 2;
-                for 列号 in 0..表.列列表.len() {
-                    let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
-                    self.表格端.写入单元格(&表.表名, &地址, "")?;
-                }
-            }
+            let 空行 = vec![String::new(); 表.列列表.len()];
+            let 清理块 = vec![空行; 旧行数 - 新矩阵.len()];
+            self.表格端.批量写入区域(&表.表名, 新矩阵.len() + 2, &清理块)?;
         }
         self.已同步矩阵.insert(表.表名.clone(), 新矩阵);
         Ok(true)
@@ -392,22 +419,37 @@ impl 同步桥 {
                 .表格端
                 .执行命令("edit.clearComments", serde_json::json!({ "range": 数据全区 }));
 
-            for (列索引, 列) in 表.列列表.iter().enumerate() {
-                let 是服务端自动列 = 列.模式 != 列模式::输入 || 列.角色 == 列角色::自增主键;
-                let 列字母 = 列索引转字母(列索引);
-                let 数据区域 = format!("{列字母}2:{列字母}200");
-                if 是服务端自动列 {
-                    self.表格端.设置区域样式(
-                        &表.表名,
-                        &数据区域,
-                        Some("#F2F4F7"),
-                        Some("#667085"),
-                        None,
-                    )?;
-                    self.表格端.设置禁止手工输入(&表.表名, &数据区域)?;
-                } else {
-                    self.表格端
-                        .设置区域样式(&表.表名, &数据区域, Some("none"), None, None)?;
+            let 全部自动只读 = 表
+                .列列表
+                .iter()
+                .all(|列| 列.模式 != 列模式::输入 || 列.角色 == 列角色::自增主键);
+            if 全部自动只读 {
+                self.表格端.设置区域样式(
+                    &表.表名,
+                    &数据全区,
+                    Some("#F8FAFC"),
+                    Some("#334155"),
+                    None,
+                )?;
+                self.表格端.设置禁止手工输入(&表.表名, &数据全区)?;
+            } else {
+                for (列索引, 列) in 表.列列表.iter().enumerate() {
+                    let 是服务端自动列 = 列.模式 != 列模式::输入 || 列.角色 == 列角色::自增主键;
+                    let 列字母 = 列索引转字母(列索引);
+                    let 数据区域 = format!("{列字母}2:{列字母}200");
+                    if 是服务端自动列 {
+                        self.表格端.设置区域样式(
+                            &表.表名,
+                            &数据区域,
+                            Some("#F2F4F7"),
+                            Some("#667085"),
+                            None,
+                        )?;
+                        self.表格端.设置禁止手工输入(&表.表名, &数据区域)?;
+                    } else {
+                        self.表格端
+                            .设置区域样式(&表.表名, &数据区域, Some("none"), None, None)?;
+                    }
                 }
             }
         }
@@ -606,31 +648,18 @@ impl 同步桥 {
                 continue;
             }
 
-            // 写入表头（第 1 行）
-            for (列号, 列) in 表.列列表.iter().enumerate() {
-                let 地址 = format!("{}1", 列索引转字母(列号));
-                self.表格端.写入单元格(&表.表名, &地址, &列.列名)?;
-            }
-
-            // 写入数据行（第 2 行起）
-            for (行偏移, 行数据) in 新矩阵.iter().enumerate() {
-                let 表格行号 = 行偏移 + 2;
-                for (列号, 文本) in 行数据.iter().enumerate() {
-                    let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
-                    self.表格端.写入单元格(&表.表名, &地址, 文本)?;
-                }
-            }
+            // 整表批量写入（表头 + 数据行），避免大表逐格 RPC 阻塞 UI
+            let mut 完整块 = Vec::with_capacity(新矩阵.len() + 1);
+            完整块.push(表.列列表.iter().map(|c| c.列名.clone()).collect());
+            完整块.extend(新矩阵.iter().cloned());
+            self.表格端.批量写入区域(&表.表名, 1, &完整块)?;
 
             // 若行数减少，清空多余尾行
             let 旧行数 = 旧矩阵.map_or(0, Vec::len);
             if 旧行数 > 新矩阵.len() {
-                for 清理偏移 in 新矩阵.len()..旧行数 {
-                    let 表格行号 = 清理偏移 + 2;
-                    for 列号 in 0..表.列列表.len() {
-                        let 地址 = format!("{}{}", 列索引转字母(列号), 表格行号);
-                        self.表格端.写入单元格(&表.表名, &地址, "")?;
-                    }
-                }
+                let 空行 = vec![String::new(); 表.列列表.len()];
+                let 清理块 = vec![空行; 旧行数 - 新矩阵.len()];
+                self.表格端.批量写入区域(&表.表名, 新矩阵.len() + 2, &清理块)?;
             }
 
             // 更新主键行索引（供错误锚定）

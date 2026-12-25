@@ -116,10 +116,13 @@ impl Spacetime订阅流 {
 
     fn 读取文本帧(&mut self, 超时: Duration) -> Result<Option<String>> {
         self.流.设置读超时(Some(超时))?;
+        let mut 分片缓冲: Vec<u8> = Vec::new();
+        let mut 正在收文本 = false;
         loop {
-            let Some(前两字节) = self.读取定长(2, true)? else {
+            let Some(前两字节) = self.读取定长(2, !正在收文本)? else {
                 return Ok(None);
             };
+            let 结束位 = (前两字节[0] & 0x80) != 0;
             let 操作码 = 前两字节[0] & 0x0F;
             let 掩码位 = (前两字节[1] & 0x80) != 0;
             let mut 长度 = (前两字节[1] & 0x7F) as u64;
@@ -145,7 +148,20 @@ impl Spacetime订阅流 {
                 }
             }
             match 操作码 {
-                0x01 => return Ok(Some(String::from_utf8(载荷).context("WebSocket 文本帧非 UTF-8")?)),
+                0x01 => {
+                    分片缓冲.clear();
+                    分片缓冲.extend_from_slice(&载荷);
+                    if 结束位 {
+                        return Ok(Some(String::from_utf8(分片缓冲).context("WebSocket 文本帧非 UTF-8")?));
+                    }
+                    正在收文本 = true;
+                }
+                0x00 if 正在收文本 => {
+                    分片缓冲.extend_from_slice(&载荷);
+                    if 结束位 {
+                        return Ok(Some(String::from_utf8(分片缓冲).context("WebSocket 分片文本帧非 UTF-8")?));
+                    }
+                }
                 0x09 => {
                     // Ping -> 立即回 Pong 保活
                     let _ = self.发送帧(0x0A, &载荷);
@@ -208,6 +224,19 @@ pub fn 解析推送消息(文本: &str) -> Result<Option<订阅推送消息>> {
     if let Some(初始) = 值.get("InitialSubscription") {
         let 表组 = 提取表更新列表(初始.get("database_update").and_then(|u| u.get("tables")));
         return Ok(Some(订阅推送消息::初始快照(表组)));
+    }
+    if let Some(已订阅) = 值.get("SubscribeApplied") {
+        let 表组 = 提取表更新列表(已订阅.get("rows").and_then(|r| r.get("table_rows")));
+        if !表组.is_empty() {
+            return Ok(Some(订阅推送消息::初始快照(表组)));
+        }
+    }
+    if let Some(错误) = 值.get("SubscriptionError") {
+        let 详情 = 错误
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("订阅查询被服务端拒绝");
+        bail!("SpacetimeDB 订阅错误：{详情}");
     }
     if let Some(轻量) = 值.get("TransactionUpdateLight") {
         let 表组 = 提取表更新列表(轻量.get("update").and_then(|u| u.get("tables")));

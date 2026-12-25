@@ -668,6 +668,8 @@ fn run_worker(
                 let _ = bridge.锁定只读受管表(&perm);
                 send_event(&event_tx, &ctx, WorkerEvent::Log("⚡ 已从本地缓存秒开渲染，正在建立 WebSocket 实时订阅…".to_string()));
             }
+        } else {
+            let _ = bridge.预建所有受管工作表();
         }
     }
 
@@ -823,7 +825,9 @@ fn sync_loop(
             match stream.拉取下一批增量(Duration::from_millis(120)) {
                 Ok(Some(msg)) if !design_mode => match bridge.应用推送增量(&msg) {
                     Ok(events) => {
-                        let _ = bridge.锁定只读受管表(perm);
+                        if perm.启用鉴权 && matches!(msg, sheetdb_sync::订阅推送消息::初始快照(_)) {
+                            let _ = bridge.锁定只读受管表(perm);
+                        }
                         emit_sync_events(event_tx, ctx, &events);
                         persist_cache(&cfg.database, bridge);
                     }
@@ -1178,6 +1182,7 @@ fn drain_events(app: &mut SheetApp, ctx: &egui::Context) {
         match ev {
             WorkerEvent::Connected { database, tables, tree, user, schema } => {
                 app.sheetdb.status = SheetDbStatus::Connected { database: database.clone(), tables };
+                app.sheetdb.show_dialog = false;
                 app.sheetdb.active_zone = tree
                     .first()
                     .and_then(|(d, zs)| zs.first().map(|(z, _)| (d.clone(), z.clone())));
