@@ -20,7 +20,7 @@ use sheetdb_sync::{
     保存登录会话, 加载库缓存, 加载登录会话, 同步事件, 同步桥, 工作台文件, 权限策略行, 本地库缓存,
     本地登录会话, 清除登录会话, 浏览器OAuth登录ParkWise, 申请匿名身份, 用户成员行, 用户权限快照,
     注册账号到认证服务, 登录ParkWise网关, 登录会话, 登录认证服务, 编码工作簿文件, 表格传输通道,
-    解包工作簿到临时路径, 读取工作台文件, 默认工作台路径,
+    解包工作簿到临时路径, 读取工作台文件, 账单索引项, 默认工作台路径,
 };
 
 use crate::SheetApp;
@@ -101,6 +101,7 @@ type DomainTree = Vec<(String, Vec<(String, Vec<(String, bool)>)>)>;
 
 enum WorkerEvent {
     Connected { database: String, tables: usize, tree: DomainTree, user: 用户权限快照, schema: sheetdb_ir::工作簿架构 },
+    BillsUpdated(Vec<账单索引项>),
     AdminData { users: Vec<用户成员行>, policies: Vec<权限策略行> },
     DesignModeChanged(bool),
     Log(String),
@@ -125,6 +126,7 @@ pub struct SheetDbUi {
     pub show_dialog: bool,
     pub show_sidebar: bool,
     pub domain_tree: DomainTree,
+    pub bill_index: Vec<账单索引项>,
     pub active_zone: Option<(String, String)>,
     pub current_user: Option<用户权限快照>,
     pub active_schema: Option<sheetdb_ir::工作簿架构>,
@@ -155,6 +157,7 @@ impl Default for SheetDbUi {
             show_dialog: false,
             show_sidebar: true,
             domain_tree: Vec::new(),
+            bill_index: Vec::new(),
             active_zone: None,
             current_user: None,
             active_schema: None,
@@ -672,6 +675,10 @@ fn run_worker(
             let _ = bridge.预建所有受管工作表();
         }
     }
+    let init_bills = bridge.提取账单索引列表();
+    if !init_bills.is_empty() {
+        send_event(&event_tx, &ctx, WorkerEvent::BillsUpdated(init_bills));
+    }
 
     // 2. 建立 SpacetimeDB 2.19 原生 WebSocket 单行增量推送订阅流（零全表轮询！）
     let queries = bridge.生成订阅查询列表();
@@ -776,6 +783,17 @@ fn sync_loop(
                     }
                     continue;
                 }
+                AdminAction::OpenBillSheet(bill_id) => {
+                    match bridge.打开单张账单工作表(&bill_id) {
+                        Ok(sheet_name) => {
+                            send_event(event_tx, ctx, WorkerEvent::Toast(format!("已打开账单工作表「{sheet_name}」")));
+                        }
+                        Err(err) => {
+                            send_event(event_tx, ctx, WorkerEvent::Toast(format!("生成账单表失败：{err}")));
+                        }
+                    }
+                    continue;
+                }
                 AdminAction::SetDesignMode(enable) => {
                     if !perm.可发布结构() {
                         send_event(event_tx, ctx, WorkerEvent::Toast("仅管理员可切换设计模式".to_string()));
@@ -829,6 +847,10 @@ fn sync_loop(
                             let _ = bridge.锁定只读受管表(perm);
                         }
                         emit_sync_events(event_tx, ctx, &events);
+                        let bills = bridge.提取账单索引列表();
+                        if !bills.is_empty() {
+                            send_event(event_tx, ctx, WorkerEvent::BillsUpdated(bills));
+                        }
                         persist_cache(&cfg.database, bridge);
                     }
                     Err(err) => send_event(event_tx, ctx, WorkerEvent::Log(format!("应用推送增量失败：{err}"))),
@@ -915,7 +937,7 @@ fn handle_admin_action(
         AdminAction::CreateTable { domain, zone, table_name, columns } => {
             handle_create_table(bridge, cfg, perm, domain, zone, table_name, columns, event_tx, ctx);
         }
-        AdminAction::SaveSdb { .. } | AdminAction::SetDesignMode(_) => {}
+        AdminAction::SaveSdb { .. } | AdminAction::SetDesignMode(_) | AdminAction::OpenBillSheet(_) => {}
     }
 }
 
@@ -1193,6 +1215,9 @@ fn drain_events(app: &mut SheetApp, ctx: &egui::Context) {
                 app.sheetdb.push_log(format!("✓ 已连接 {database}{role_hint}（可见 {tables} 张表）"));
                 app.toast = Some((format!("SheetDB 已连接：{database}{role_hint}"), crate::now_ms()));
             }
+            WorkerEvent::BillsUpdated(bills) => {
+                app.sheetdb.bill_index = bills;
+            }
             WorkerEvent::AdminData { users, policies } => {
                 app.sheetdb.admin.users = users;
                 app.sheetdb.admin.policies = policies;
@@ -1422,12 +1447,14 @@ pub fn show_sidebar(app: &mut SheetApp, ui: &mut Ui) {
         _ => String::new(),
     };
     let tree = app.sheetdb.domain_tree.clone();
+    let bills = app.sheetdb.bill_index.clone();
     let mut activate_target: Option<String> = None;
+    let mut open_bill_id: Option<String> = None;
 
     egui::Panel::left("sheetdb_domain_sidebar")
         .resizable(true)
-        .default_size(216.0)
-        .size_range(172.0..=300.0)
+        .default_size(236.0)
+        .size_range(180.0..=320.0)
         .frame(
             egui::Frame::NONE
                 .fill(t.ribbon)
@@ -1442,14 +1469,20 @@ pub fn show_sidebar(app: &mut SheetApp, ui: &mut Ui) {
             let list_h = (ui.available_height() - 62.0).max(80.0);
             egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                 sidebar_tree(ui, &tree, &active_sheet, &t, &mut activate_target);
+                if !bills.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    sidebar_bills_tree(ui, &bills, &active_sheet, &t, &mut open_bill_id);
+                }
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                ui.label(RichText::new("蓝标 = 云端表  |  # = 本地自由区").size(11.0).color(t.text_dim));
+                ui.label(RichText::new("蓝标 = 云端表  |  青标 = 账单表").size(11.0).color(t.text_dim));
                 ui.add_space(4.0);
                 let can_pub = app.sheetdb.can_publish_schema();
                 let pub_btn = ui.add_enabled(
                     can_pub,
-                    egui::Button::new(RichText::new(if can_pub { "发布表结构变更" } else { "发布表结构（仅管理员）" }).size(12.5).color(t.text))
+                    egui::Button::new(RichText::new(if can_pub { "发布表结构变更" } else { "只读财务联动模式" }).size(12.5).color(t.text))
                         .fill(t.hover)
                         .corner_radius(6.0)
                         .min_size(vec2(ui.available_width(), 28.0)),
@@ -1466,6 +1499,44 @@ pub fn show_sidebar(app: &mut SheetApp, ui: &mut Ui) {
         }
         let _ = app.run("sheet.activate", serde_json::json!({ "sheet": sheet }));
     }
+    if let Some(bill_id) = open_bill_id {
+        app.sheetdb.send_admin(AdminAction::OpenBillSheet(bill_id));
+    }
+}
+
+fn sidebar_bills_tree(
+    ui: &mut Ui,
+    bills: &[账单索引项],
+    active_sheet: &str,
+    t: &Tokens,
+    open_bill_id: &mut Option<String>,
+) {
+    let mut groups: Vec<(String, Vec<&账单索引项>)> = Vec::new();
+    for item in bills {
+        if let Some((_, list)) = groups.iter_mut().find(|(p, _)| p == &item.账期) {
+            list.push(item);
+        } else {
+            groups.push((item.账期.clone(), vec![item]));
+        }
+    }
+    egui::CollapsingHeader::new(RichText::new(format!("月度账单（{} 张）", bills.len())).size(12.5).strong().color(t.text))
+        .default_open(true)
+        .show(ui, |ui| {
+            for (period, items) in groups {
+                egui::CollapsingHeader::new(RichText::new(format!("{period} ({})", items.len())).size(12.0).color(t.text_dim))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for bill in items {
+                            let label = format!("{} · {} (¥{})", bill.bill_id, bill.租户名, bill.应收合计);
+                            let mut clicked: Option<String> = None;
+                            sidebar_table_row(ui, &bill.bill_id, &label, active_sheet == bill.工作表名, t, &mut clicked);
+                            if clicked.is_some() {
+                                *open_bill_id = Some(bill.bill_id.clone());
+                            }
+                        }
+                    });
+            }
+        });
 }
 
 fn sidebar_header(app: &mut SheetApp, ui: &mut Ui, db_name: &str, t: &Tokens) {

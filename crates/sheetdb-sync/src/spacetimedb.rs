@@ -1237,6 +1237,11 @@ pub fn 按列名格式化单元格文本(列名: &str, 值: &Value) -> String {
             return 格式化定点小数(整数, 10_000, 4);
         }
     }
+    if let Some(文本) = 实际值.as_str() {
+        if 列名.ends_with("_bank_account") {
+            return crate::parkwise_bill::美化银行账户文本(文本);
+        }
+    }
     json值转单元格文本(实际值)
 }
 

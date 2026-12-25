@@ -100,6 +100,16 @@ impl 同步桥 {
         self.已同步矩阵.clone()
     }
 
+    /// 提取当前缓存中全部 ParkWise 账单索引（供左侧栏按账期展示，点哪张开哪张 Sheet）。
+    pub fn 提取账单索引列表(&self) -> Vec<crate::parkwise_bill::账单索引项> {
+        crate::parkwise_bill::提取账单索引列表(&self.架构, &self.已同步矩阵)
+    }
+
+    /// 在 GridCraft 中按 `bill_id` 生成并激活「一账单一 Sheet」的排版账单工作表。
+    pub fn 打开单张账单工作表(&mut self, bill_id: &str) -> Result<String> {
+        crate::parkwise_bill::渲染单张账单工作表(&mut self.表格端, &self.架构, &self.已同步矩阵, bill_id)
+    }
+
     /// 管理员进入「设计模式」：解锁所有受管表第 2 行公式格，将服务端公式回显为 A1 风格
     ///（如 `=E2 - F2`）并标淡琥珀底色提示可编辑；设计模式下暂停普通数据行上行提交，防止把公式当数据写入。
     pub fn 进入设计模式(&mut self) -> Result<()> {

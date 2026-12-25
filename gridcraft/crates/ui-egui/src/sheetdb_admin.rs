@@ -31,6 +31,7 @@ pub enum AdminAction {
         sanitize: bool,
     },
     SetDesignMode(bool),
+    OpenBillSheet(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
