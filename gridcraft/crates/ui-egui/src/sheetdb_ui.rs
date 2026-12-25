@@ -94,7 +94,7 @@ struct GridCmd {
 type DomainTree = Vec<(String, Vec<(String, Vec<(String, bool)>)>)>;
 
 enum WorkerEvent {
-    Connected { database: String, tables: usize, tree: DomainTree, user: 用户权限快照 },
+    Connected { database: String, tables: usize, tree: DomainTree, user: 用户权限快照, schema: sheetdb_ir::工作簿架构 },
     AdminData { users: Vec<用户成员行>, policies: Vec<权限策略行> },
     DesignModeChanged(bool),
     Log(String),
@@ -121,6 +121,7 @@ pub struct SheetDbUi {
     pub domain_tree: DomainTree,
     pub active_zone: Option<(String, String)>,
     pub current_user: Option<用户权限快照>,
+    pub active_schema: Option<sheetdb_ir::工作簿架构>,
     pub design_mode: bool,
     pub sdb_path: Option<PathBuf>,
     pending_open_sdb: Option<PathBuf>,
@@ -149,6 +150,7 @@ impl Default for SheetDbUi {
             domain_tree: Vec::new(),
             active_zone: None,
             current_user: None,
+            active_schema: None,
             design_mode: false,
             sdb_path: None,
             pending_open_sdb: None,
@@ -183,6 +185,26 @@ impl SheetDbUi {
 
     pub fn can_publish_schema(&self) -> bool {
         self.current_user.as_ref().is_none_or(用户权限快照::可发布结构)
+    }
+
+    /// Returns the server-side formula formatted for the formula bar (`fx`) when a computed cell
+    /// is selected in Run Mode (e.g. `G3` shows `=E3 - F3`), while keeping the authoritative server
+    /// value in the grid cell itself.
+    pub fn formula_bar_override(&self, sheet: &str, row_0: u32, col_0: u32) -> Option<String> {
+        if !self.is_connected() || self.design_mode || row_0 == 0 {
+            return None;
+        }
+        let table = self.active_schema.as_ref()?.查找表(sheet)?;
+        let col = table.列列表.get(col_0 as usize)?;
+        let raw = col.公式.as_deref()?;
+        let row_1 = row_0 + 1;
+        let mut display = raw.to_string();
+        for (idx, c) in table.列列表.iter().enumerate() {
+            let structured = format!("[@{}]", c.列名);
+            let a1 = format!("{}{row_1}", sheetdb_sync::列索引转字母(idx));
+            display = display.replace(&structured, &a1);
+        }
+        Some(display)
     }
 
     /// Returns whether `sheet_name` should be shown in the bottom tab strip for the active zone.
@@ -513,7 +535,13 @@ fn run_worker(
     send_event(
         &event_tx,
         &ctx,
-        WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone() },
+        WorkerEvent::Connected {
+            database: cfg.database.clone(),
+            tables: table_count,
+            tree,
+            user: perm.clone(),
+            schema: visible_schema.clone(),
+        },
     );
 
     let transport = ChannelTransport { cmd_tx, ctx: ctx.clone(), stop: Arc::clone(&flags.stop) };
@@ -845,6 +873,7 @@ fn handle_create_table(
     }
     let table_count = new_schema.表列表.len();
     let tree = build_domain_tree(&new_schema, perm);
+    let schema_snap = new_schema.clone();
     match bridge.应用新架构并回填(new_schema, &[]) {
         Ok(events) => {
             let _ = bridge.锁定只读受管表(perm);
@@ -852,7 +881,7 @@ fn handle_create_table(
             send_event(
                 event_tx,
                 ctx,
-                WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone() },
+                WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone(), schema: schema_snap },
             );
             send_event(event_tx, ctx, WorkerEvent::Toast(format!("已创建并热发布「{domain} / {zone} / {table_name}」！")));
         }
@@ -905,6 +934,7 @@ fn handle_schema_publish(
         .collect();
     let table_count = new_schema.表列表.len();
     let tree = build_domain_tree(&new_schema, perm);
+    let schema_snap = new_schema.clone();
     match bridge.应用新架构并回填(new_schema, &backfill_tables) {
         Ok(events) => {
             let _ = bridge.锁定只读受管表(perm);
@@ -912,7 +942,7 @@ fn handle_schema_publish(
             send_event(
                 event_tx,
                 ctx,
-                WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone() },
+                WorkerEvent::Connected { database: cfg.database.clone(), tables: table_count, tree, user: perm.clone(), schema: schema_snap },
             );
             send_event(event_tx, ctx, WorkerEvent::Toast(format!("表结构热发布成功！当前共 {table_count} 张受管表")));
         }
@@ -1046,12 +1076,13 @@ fn drain_events(app: &mut SheetApp, ctx: &egui::Context) {
     }
     for ev in pending {
         match ev {
-            WorkerEvent::Connected { database, tables, tree, user } => {
+            WorkerEvent::Connected { database, tables, tree, user, schema } => {
                 app.sheetdb.status = SheetDbStatus::Connected { database: database.clone(), tables };
                 app.sheetdb.active_zone = tree
                     .first()
                     .and_then(|(d, zs)| zs.first().map(|(z, _)| (d.clone(), z.clone())));
                 app.sheetdb.domain_tree = tree;
+                app.sheetdb.active_schema = Some(schema);
                 let role_hint = if user.启用鉴权 { format!(" · {}({})", user.姓名, user.角色) } else { String::new() };
                 app.sheetdb.current_user = Some(user);
                 app.sheetdb.push_log(format!("✓ 已连接 {database}{role_hint}（可见 {tables} 张表）"));

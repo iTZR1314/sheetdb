@@ -144,15 +144,16 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 let id = egui::Id::unique("gridcraft.formula_bar");
                 let selection_id = id.with(("locked_selection", ui.ctx().viewport_id()));
-                // A spill child shows its anchor's formula muted and read-only.
-                let read_only = active_spill_anchor(app).is_some();
+                // A spill child (or a SheetDB server-computed cell in Run Mode) shows its formula muted and read-only.
+                let server_formula = active_sheetdb_formula(app);
+                let read_only = active_spill_anchor(app).is_some() || server_formula.is_some();
                 let info = if app.editor.is_some() {
                     child.data_mut(|d| d.remove::<(egui::Id, TextCursorState)>(selection_id));
                     editor_widget(app, &mut child, id, font.clone(), true, inner.width(), inner.height())
                 } else {
                     // Show the active cell's content (a Python cell's code in the code editor's
                     // colours); clicking starts editing in the bar.
-                    let text = active_input(app);
+                    let text = server_formula.unwrap_or_else(|| active_input(app));
                     let color = if read_only { t.text_disabled } else { t.text };
                     let python = active_python(app).is_some();
                     let galley = if python && !read_only {
@@ -223,6 +224,21 @@ fn max_lines(window_h: f32, room: f32, row_h: f32) -> usize {
 fn dragged_lines(y: f32, top: f32, row_h: f32, most: usize) -> usize {
     let extra = ((y - top - one_line(row_h)) / row_h).round();
     if extra.is_finite() && extra > 0.0 { (extra as usize + 1).min(most) } else { 1 }
+}
+
+/// Returns the SheetDB server-computed formula for the active cell (if any) so the `fx` bar
+/// displays it read-only while the grid keeps the authoritative SpacetimeDB value.
+#[cfg(not(target_arch = "wasm32"))]
+fn active_sheetdb_formula(app: &SheetApp) -> Option<String> {
+    let doc = app.session.active()?;
+    let sh = doc.wb.active()?;
+    let cell = doc.selection.active;
+    app.sheetdb.formula_bar_override(&sh.name, cell.row, cell.col)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn active_sheetdb_formula(_app: &SheetApp) -> Option<String> {
+    None
 }
 
 /// The bar's bottom edge: dragging it sets the bar's height in whole lines, as in Excel. The bar
