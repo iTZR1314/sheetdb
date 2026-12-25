@@ -1375,6 +1375,50 @@ fn sidebar_table_row(
     }
 }
 
+/// Silently saves the active cloud workbook (styles, charts, `#` freeform sheets) into its `.sdb`
+/// file right before window close / quit so the app never prompts "Save Changes to Book1?".
+pub fn save_sdb_before_close(app: &mut SheetApp) {
+    let Some(sdb_path) = app.sheetdb.sdb_path.clone() else {
+        return;
+    };
+    let db = app.sheetdb.config.database.clone();
+    let tmp_xlsx = std::env::temp_dir().join(format!("sheetdb_close_{db}.xlsx"));
+    let workbook_b64 = if app.run("file.save", serde_json::json!({ "path": tmp_xlsx.display().to_string() })).is_ok() {
+        编码工作簿文件(&tmp_xlsx).ok()
+    } else {
+        None
+    };
+    let prev = 读取工作台文件(&sdb_path).ok();
+    let saved_sess = 加载登录会话();
+    let conn = prev
+        .as_ref()
+        .map(|w| w.connection.clone())
+        .or(saved_sess)
+        .unwrap_or_else(|| 本地登录会话 {
+            server_url: app.sheetdb.config.server_url.clone(),
+            auth_url: app.sheetdb.config.auth_url.clone(),
+            database: db.clone(),
+            username: app.sheetdb.config.username.clone(),
+            name: app.sheetdb.current_user.as_ref().map(|u| u.姓名.clone()).unwrap_or_default(),
+            dept: app.sheetdb.current_user.as_ref().map(|u| u.部门.clone()).unwrap_or_default(),
+            identity: String::new(),
+            token: String::new(),
+            auto_login: app.sheetdb.config.auto_login,
+        });
+    let cached = 加载库缓存(&db);
+    let ws_file = 工作台文件 {
+        version: SDB格式版本,
+        connection: conn,
+        schema: cached.as_ref().map(|c| c.schema.clone()).or_else(|| prev.as_ref().and_then(|w| w.schema.clone())),
+        table_cache: cached
+            .map(|c| c.表快照矩阵)
+            .or_else(|| prev.map(|w| w.table_cache))
+            .unwrap_or_default(),
+        workbook_xlsx_base64: workbook_b64,
+    };
+    let _ = 写入工作台文件(&sdb_path, &ws_file);
+}
+
 /// Modal dialog for configuring, connecting, and inspecting SheetDB live sync.
 pub fn show_dialog(app: &mut SheetApp, ctx: &egui::Context) {
     crate::sheetdb_admin::show_windows(app, ctx);

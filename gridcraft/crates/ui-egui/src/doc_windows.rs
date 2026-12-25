@@ -236,6 +236,12 @@ impl DocWindows {
             // Quitting: every workbook has been answered for; the root's close ends the app.
             return None;
         }
+        if app.sheetdb.is_connected() {
+            let _ = app.commit_edit(0, 0, false, false);
+            crate::sheetdb_ui::save_sdb_before_close(app);
+            app.allow_close = true;
+            return None;
+        }
         let window = *self.list.get(id)?;
         app.enter_window(window);
         app.run_or_alert("window.close", json!({"window": window}));

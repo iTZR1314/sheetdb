@@ -15,6 +15,13 @@ impl SheetApp {
         if self.allow_close {
             return CloseDecision::Close;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sheetdb.is_connected() {
+            let _ = self.commit_edit(0, 0, false, false);
+            crate::sheetdb_ui::save_sdb_before_close(self);
+            self.allow_close = true;
+            return CloseDecision::Close;
+        }
         if self.native_windows {
             return CloseDecision::Hold;
         }
@@ -44,6 +51,13 @@ impl SheetApp {
     /// Asks about the next unsaved workbook before quitting, in its window, or closes the app
     /// once none is left.
     pub(crate) fn continue_quit(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sheetdb.is_connected() {
+            crate::sheetdb_ui::save_sdb_before_close(self);
+            self.allow_close = true;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            return;
+        }
         let dirty = self.session.documents().iter().find(|d| d.is_dirty()).map(|d| d.uid);
         match dirty.and_then(|uid| self.session.doc_window(uid)) {
             Some(window) => {
