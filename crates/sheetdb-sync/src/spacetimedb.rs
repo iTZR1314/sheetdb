@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sheetdb_ir::{列定义, 列模式, 列类型, 列角色, 工作簿架构, 表定义};
 
-use crate::net::连接地址;
+use crate::net::{提取路径前缀, 连接地址};
 
 /// 单次 SQL 查询返回的表快照。
 #[derive(Debug, Clone, PartialEq)]
@@ -260,9 +260,11 @@ impl Spacetime客户端 {
         正文: &str,
     ) -> Result<(u16, String)> {
         let (mut 流, 主机头) = 连接地址(&self.服务地址)?;
+        let 路径前缀 = 提取路径前缀(&self.服务地址);
+        let 完整路径 = format!("{路径前缀}{路径}");
 
         let mut 报文 = format!(
-            "{方法} {路径} HTTP/1.1\r\nHost: {主机头}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{方法} {完整路径} HTTP/1.1\r\nHost: {主机头}\r\nConnection: close\r\nContent-Length: {}\r\n",
             正文.len()
         );
         if let Some(类型) = 内容类型 {
@@ -286,6 +288,11 @@ impl Spacetime客户端 {
 }
 
 fn 解析Http响应(原始字节: &[u8]) -> Result<(u16, String)> {
+    let (状态码, _头部, 正文) = 解析Http响应含头(原始字节)?;
+    Ok((状态码, 正文))
+}
+
+fn 解析Http响应含头(原始字节: &[u8]) -> Result<(u16, String, String)> {
     let 分隔位置 = 原始字节
         .windows(4)
         .position(|窗口| 窗口 == b"\r\n\r\n")
@@ -310,7 +317,132 @@ fn 解析Http响应(原始字节: &[u8]) -> Result<(u16, String)> {
         原始体.to_vec()
     };
     let 正文 = String::from_utf8(解码体).context("HTTP 响应正文非 UTF-8")?;
-    Ok((状态码, 正文))
+    Ok((状态码, 头部文本.to_string(), 正文))
+}
+
+/// ParkWise 多租户统一网关登录成功后的会话与自动解析出的租户库路由。
+#[derive(Debug, Clone)]
+pub struct ParkWise网关会话 {
+    pub 服务地址: String,
+    pub 库名: String,
+    pub 公司标识: String,
+    pub 公司名称: String,
+    pub 账号: String,
+    pub token: String,
+}
+
+/// 通过 ParkWise 统一登录网关（`POST /gw/login` + `GET /api/tenant-config`）完成三要素登录：
+/// 公司名称（如 `mingde`）+ 账号（如手机号）+ 密码，自动签发租户 JWT 并解析目标 SpacetimeDB 库名。
+pub fn 登录ParkWise网关(
+    网关地址: &str,
+    公司标识: &str,
+    账号: &str,
+    密码: &str,
+) -> Result<ParkWise网关会话> {
+    let 网关根 = 网关地址.trim().trim_end_matches('/');
+    let 公司 = 公司标识.trim().to_ascii_lowercase();
+    if 公司.is_empty() {
+        bail!("请填写公司名称（英文标识，例如 mingde）");
+    }
+    if 账号.trim().is_empty() || 密码.is_empty() {
+        bail!("请填写账号与密码");
+    }
+
+    // 1. POST /gw/login
+    let (mut 流, 主机头) = 连接地址(网关根)?;
+    let 正文 = serde_json::json!({
+        "company": 公司,
+        "account": 账号.trim(),
+        "password": 密码,
+        "remember": true,
+    })
+    .to_string();
+    let 报文 = format!(
+        "POST /gw/login HTTP/1.1\r\nHost: {主机头}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{正文}",
+        正文.len()
+    );
+    流.write_all(报文.as_bytes())?;
+    流.flush()?;
+    let mut 响应字节 = Vec::new();
+    流.read_to_end(&mut 响应字节)?;
+    let (状态码, 响应头, 响应体) = 解析Http响应含头(&响应字节)?;
+
+    if !(200..300).contains(&状态码) {
+        match 状态码 {
+            401 | 403 => bail!("公司名称、账号或密码不正确，或账号已停用"),
+            404 => bail!("公司名称「{公司}」不存在或登录入口不可用"),
+            429 => bail!("登录尝试过于频繁，请稍后再试"),
+            _ => bail!("ParkWise 登录网关返回 HTTP {状态码}：{}", 响应体.trim()),
+        }
+    }
+
+    let 数据: Value = serde_json::from_str(&响应体)
+        .with_context(|| format!("登录网关返回格式异常：{响应体}"))?;
+    let token = 数据
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .context("登录网关响应缺少有效 token")?
+        .to_string();
+    let 公司名称 = 数据
+        .get("company_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&公司)
+        .to_string();
+
+    // 提取 Set-Cookie 中的路由票据（pw_route / pw_slug）以查询租户库名
+    let cookie头: String = 响应头
+        .lines()
+        .filter_map(|行| {
+            let (名, 值) = 行.split_once(':')?;
+            名.trim()
+                .eq_ignore_ascii_case("set-cookie")
+                .then(|| 值.split(';').next().unwrap_or("").trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // 2. GET /api/tenant-config?company=<公司> 解析多租户共享引擎库名（如 pw-mingde / yizu-server-yz18m）
+    let mut 库名 = "yizu-server-yz18m".to_string();
+    if let Ok((mut 配置流, 配置主机)) = 连接地址(网关根) {
+        let mut 查询报文 = format!(
+            "GET /api/tenant-config?company={} HTTP/1.1\r\nHost: {配置主机}\r\nConnection: close\r\n",
+            百分号编码(&公司)
+        );
+        if !cookie头.is_empty() {
+            查询报文.push_str(&format!("Cookie: {cookie头}\r\n"));
+        }
+        查询报文.push_str("\r\n");
+        if 配置流.write_all(查询报文.as_bytes()).is_ok() && 配置流.flush().is_ok() {
+            let mut 字节 = Vec::new();
+            if 配置流.read_to_end(&mut 字节).is_ok() {
+                if let Ok((200, 体)) = 解析Http响应(&字节) {
+                    if let Ok(json) = serde_json::from_str::<Value>(&体) {
+                        if let Some(db) = json
+                            .get("databaseName")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            库名 = db.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ParkWise网关会话 {
+        服务地址: format!("{网关根}/{公司}"),
+        库名,
+        公司标识: 公司,
+        公司名称,
+        账号: 账号.trim().to_string(),
+        token,
+    })
 }
 
 fn 解码分块正文(mut 剩余: &[u8]) -> Result<Vec<u8>> {

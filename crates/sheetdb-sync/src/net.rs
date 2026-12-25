@@ -103,3 +103,18 @@ pub fn 连接地址(原始地址: &str) -> Result<(传输流, String)> {
         .with_context(|| format!("创建 TLS 握手连接失败：{主机名}"))?;
     Ok((传输流::加密(Box::new(StreamOwned::new(conn, tcp))), 主机端口段.to_string()))
 }
+
+/// 提取 URL 中的路径前缀（如 `https://kwzg.yizuw.cn/mingde` → `"/mingde"`，`https://yz.furong.org` → `""`）。
+pub fn 提取路径前缀(原始地址: &str) -> String {
+    let 裁剪 = 原始地址.trim().trim_end_matches('/');
+    let 剩余 = 裁剪
+        .strip_prefix("https://")
+        .or_else(|| 裁剪.strip_prefix("wss://"))
+        .or_else(|| 裁剪.strip_prefix("http://"))
+        .or_else(|| 裁剪.strip_prefix("ws://"))
+        .unwrap_or(裁剪);
+    match 剩余.find('/') {
+        Some(pos) => 剩余[pos..].trim_end_matches('/').to_string(),
+        None => String::new(),
+    }
+}

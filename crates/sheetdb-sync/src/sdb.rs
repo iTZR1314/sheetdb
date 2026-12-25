@@ -180,6 +180,7 @@ mod tests {
                 server_url: "http://100.78.159.43:32100".into(),
                 auth_url: "http://100.78.159.43:32101".into(),
                 database: "parkwise".into(),
+                company: String::new(),
                 username: "admin".into(),
                 name: "系统管理员".into(),
                 dept: "总部".into(),

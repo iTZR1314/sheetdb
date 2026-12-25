@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::net::{传输流, 连接地址};
+use crate::net::{传输流, 提取路径前缀, 连接地址};
 use crate::spacetimedb::百分号编码;
 
 /// 单张表在一次 WebSocket 推送中的增量变更。
@@ -46,8 +46,9 @@ impl Spacetime订阅流 {
 
         let 握手键 = 生成随机Ws密钥();
         let 编码库名 = 百分号编码(库名);
+        let 路径前缀 = 提取路径前缀(服务地址);
         let mut 握手报文 = format!(
-            "GET /v1/database/{编码库名}/subscribe HTTP/1.1\r\n\
+            "GET {路径前缀}/v1/database/{编码库名}/subscribe HTTP/1.1\r\n\
              Host: {主机端口}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\

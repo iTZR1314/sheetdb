@@ -13,6 +13,8 @@ pub struct 本地登录会话 {
     pub server_url: String,
     pub auth_url: String,
     pub database: String,
+    #[serde(default)]
+    pub company: String,
     pub username: String,
     pub name: String,
     pub dept: String,
