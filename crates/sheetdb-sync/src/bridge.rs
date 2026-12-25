@@ -100,6 +100,58 @@ impl 同步桥 {
         self.已同步矩阵.clone()
     }
 
+    /// 管理员进入「设计模式」：解锁所有受管表第 2 行公式格，将服务端公式回显为 A1 风格
+    ///（如 `=E2 - F2`）并标淡琥珀底色提示可编辑；设计模式下暂停普通数据行上行提交，防止把公式当数据写入。
+    pub fn 进入设计模式(&mut self) -> Result<()> {
+        let 表克隆列表 = self.架构.表列表.clone();
+        for 表 in &表克隆列表 {
+            if 表.列列表.is_empty() {
+                continue;
+            }
+            let 末列字母 = 列索引转字母(表.列列表.len() - 1);
+            let 第二行区 = format!("A2:{末列字母}2");
+            let _ = self.表格端.清除区域数据验证(&表.表名, &第二行区);
+            for (列号, 列) in 表.列列表.iter().enumerate() {
+                if let Some(ref 公式) = 列.公式 {
+                    let 格 = format!("{}2", 列索引转字母(列号));
+                    let 展示公式 = 公式转为第二行展示(公式, 表);
+                    let _ = self.表格端.写入单元格(&表.表名, &格, &展示公式);
+                    let _ = self.表格端.设置区域样式(
+                        &表.表名,
+                        &格,
+                        Some("#FEF3C7"),
+                        Some("#92400E"),
+                        None,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 退出「设计模式」：恢复受管表第 2 行的服务端权威值，并重新套上运行态双区样式与自动列锁定。
+    pub fn 退出设计模式(&mut self) -> Result<()> {
+        let 表克隆列表 = self.架构.表列表.clone();
+        for 表 in &表克隆列表 {
+            if let Some(首行) = self.已同步矩阵.get(&表.表名).and_then(|m| m.first()).cloned() {
+                for (列号, 文本) in 首行.iter().enumerate() {
+                    let 格 = format!("{}2", 列索引转字母(列号));
+                    let _ = self.表格端.写入单元格(&表.表名, &格, 文本);
+                }
+            } else {
+                for (列号, 列) in 表.列列表.iter().enumerate() {
+                    if 列.公式.is_some() {
+                        let 格 = format!("{}2", 列索引转字母(列号));
+                        let _ = self.表格端.写入单元格(&表.表名, &格, "");
+                    }
+                }
+            }
+        }
+        self.自动配置双区视觉样式()?;
+        self.自动配置下拉验证()?;
+        Ok(())
+    }
+
     /// 从 `.sdb` 解包出的原生工作簿恢复全部用户样式、列宽、图表与 `#` 自由表，并加载文本快照用于增量差分。
     pub fn 从工作簿快照恢复(
         &mut self,
@@ -1215,6 +1267,16 @@ pub fn 规范化第二行公式(公式: &str, 表头行: &[String]) -> String {
         }
         结果.push(ch);
         i += 1;
+    }
+    结果
+}
+
+fn 公式转为第二行展示(公式: &str, 表: &表定义) -> String {
+    let mut 结果 = 公式.to_string();
+    for (列号, 列) in 表.列列表.iter().enumerate() {
+        let 结构引用 = format!("[@{}]", 列.列名);
+        let 格引用 = format!("{}2", 列索引转字母(列号));
+        结果 = 结果.replace(&结构引用, &格引用);
     }
     结果
 }

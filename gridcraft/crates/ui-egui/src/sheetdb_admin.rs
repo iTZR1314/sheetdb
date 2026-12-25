@@ -30,6 +30,7 @@ pub enum AdminAction {
         path: std::path::PathBuf,
         sanitize: bool,
     },
+    SetDesignMode(bool),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

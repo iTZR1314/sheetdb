@@ -272,6 +272,13 @@ impl GridCraft客户端 {
         Ok(())
     }
 
+    /// 清除指定区域的数据验证（用于管理员进入设计模式解锁第 2 行公式格）。
+    pub fn 清除区域数据验证(&mut self, 工作表名: &str, 区域: &str) -> Result<()> {
+        self.执行命令("sheet.activate", json!({ "sheet": 工作表名 }))?;
+        self.执行命令("data.validation", json!({ "range": 区域, "clear": true }))?;
+        Ok(())
+    }
+
     /// 为服务端自动计算列设置禁止手工输入验证（`=FALSE` Stop 拦截，不影响服务端 `cell.set` 写入）。
     pub fn 设置禁止手工输入(&mut self, 工作表名: &str, 区域: &str) -> Result<()> {
         self.执行命令("sheet.activate", json!({ "sheet": 工作表名 }))?;

@@ -96,6 +96,7 @@ type DomainTree = Vec<(String, Vec<(String, Vec<(String, bool)>)>)>;
 enum WorkerEvent {
     Connected { database: String, tables: usize, tree: DomainTree, user: 用户权限快照 },
     AdminData { users: Vec<用户成员行>, policies: Vec<权限策略行> },
+    DesignModeChanged(bool),
     Log(String),
     Toast(String),
     Error(String),
@@ -120,6 +121,7 @@ pub struct SheetDbUi {
     pub domain_tree: DomainTree,
     pub active_zone: Option<(String, String)>,
     pub current_user: Option<用户权限快照>,
+    pub design_mode: bool,
     pub sdb_path: Option<PathBuf>,
     pending_open_sdb: Option<PathBuf>,
     pub admin: AdminUiState,
@@ -147,6 +149,7 @@ impl Default for SheetDbUi {
             domain_tree: Vec::new(),
             active_zone: None,
             current_user: None,
+            design_mode: false,
             sdb_path: None,
             pending_open_sdb: None,
             admin: AdminUiState::default(),
@@ -335,6 +338,7 @@ impl SheetDbUi {
         }
         self.status = SheetDbStatus::Disconnected;
         self.current_user = None;
+        self.design_mode = false;
     }
 
     pub fn trigger_sync_now(&self) {
@@ -628,28 +632,58 @@ fn sync_loop(
     ctx: &egui::Context,
 ) {
     let token = session.map(|s| s.token.as_str());
+    let mut design_mode = false;
     while !flags.stop.load(Ordering::SeqCst) {
         while let Ok(action) = admin_rx.try_recv() {
-            if let AdminAction::SaveSdb { path, sanitize } = action {
-                match save_sdb_workspace(bridge, session, cfg, &path, sanitize) {
-                    Ok(()) => {
-                        let kind = if sanitize { "脱敏分享模板" } else { "云端工作台" };
-                        send_event(event_tx, ctx, WorkerEvent::Toast(format!("已保存{kind}：{}", path.display())));
+            match action {
+                AdminAction::SaveSdb { path, sanitize } => {
+                    match save_sdb_workspace(bridge, session, cfg, &path, sanitize) {
+                        Ok(()) => {
+                            let kind = if sanitize { "脱敏分享模板" } else { "云端工作台" };
+                            send_event(event_tx, ctx, WorkerEvent::Toast(format!("已保存{kind}：{}", path.display())));
+                        }
+                        Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("保存 .sdb 失败：{err}"))),
                     }
-                    Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("保存 .sdb 失败：{err}"))),
+                    continue;
                 }
-                continue;
+                AdminAction::SetDesignMode(enable) => {
+                    if !perm.可发布结构() {
+                        send_event(event_tx, ctx, WorkerEvent::Toast("仅管理员可切换设计模式".to_string()));
+                        continue;
+                    }
+                    let res = if enable { bridge.进入设计模式() } else { bridge.退出设计模式() };
+                    match res {
+                        Ok(()) => {
+                            design_mode = enable;
+                            send_event(event_tx, ctx, WorkerEvent::DesignModeChanged(enable));
+                            let tip = if enable {
+                                "已进入设计模式：第 2 行琥珀底公式格可直接编辑，改完请点「发布结构」"
+                            } else {
+                                "已退出设计模式并恢复运行态只读锁定"
+                            };
+                            send_event(event_tx, ctx, WorkerEvent::Toast(tip.to_string()));
+                        }
+                        Err(err) => send_event(event_tx, ctx, WorkerEvent::Toast(format!("切换设计模式失败：{err}"))),
+                    }
+                    continue;
+                }
+                other => {
+                    handle_admin_action(bridge, admin_client, cfg, perm, other, event_tx, ctx);
+                    let queries = bridge.生成订阅查询列表();
+                    *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
+                    persist_cache(&cfg.database, bridge);
+                }
             }
-            handle_admin_action(bridge, admin_client, cfg, perm, action, event_tx, ctx);
-            let queries = bridge.生成订阅查询列表();
-            *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
-            persist_cache(&cfg.database, bridge);
         }
         if flags.publish_schema.swap(false, Ordering::SeqCst) {
             if !perm.可发布结构() {
                 send_event(event_tx, ctx, WorkerEvent::Toast(format!("无权限：角色「{}」不可发布表结构", perm.角色)));
             } else {
                 handle_schema_publish(bridge, cfg, perm, event_tx, ctx);
+                if design_mode {
+                    design_mode = false;
+                    send_event(event_tx, ctx, WorkerEvent::DesignModeChanged(false));
+                }
                 let queries = bridge.生成订阅查询列表();
                 *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
                 persist_cache(&cfg.database, bridge);
@@ -659,7 +693,7 @@ fn sync_loop(
         if let Some(stream) = ws.as_mut() {
             // 优先阻塞 120ms 接收服务端毫秒级 WebSocket 单行推送（0 HTTP 轮询）
             match stream.拉取下一批增量(Duration::from_millis(120)) {
-                Ok(Some(msg)) => match bridge.应用推送增量(&msg) {
+                Ok(Some(msg)) if !design_mode => match bridge.应用推送增量(&msg) {
                     Ok(events) => {
                         let _ = bridge.锁定只读受管表(perm);
                         emit_sync_events(event_tx, ctx, &events);
@@ -667,25 +701,29 @@ fn sync_loop(
                     }
                     Err(err) => send_event(event_tx, ctx, WorkerEvent::Log(format!("应用推送增量失败：{err}"))),
                 },
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(err) => {
                     send_event(event_tx, ctx, WorkerEvent::Log(format!("WebSocket 断开，正在自动重连：{err}")));
                     let queries = bridge.生成订阅查询列表();
                     *ws = Spacetime订阅流::连接并订阅(&cfg.server_url, &cfg.database, token, &queries).ok();
                 }
             }
-            // 检测本地用户编辑并上行提交（不触发任何全表 SELECT *）
-            if let Ok(events) = bridge.仅提交本地编辑() {
-                emit_sync_events(event_tx, ctx, &events);
+            // 设计模式下暂停普通数据上行，防止将第 2 行编辑中的公式当数据提交
+            if !design_mode {
+                if let Ok(events) = bridge.仅提交本地编辑() {
+                    emit_sync_events(event_tx, ctx, &events);
+                }
             }
         } else {
             sleep_interruptible(cfg.poll_ms, &flags.stop, &flags.force_sync);
             if flags.stop.load(Ordering::SeqCst) {
                 break;
             }
-            if let Ok(events) = bridge.同步一轮() {
-                emit_sync_events(event_tx, ctx, &events);
-                persist_cache(&cfg.database, bridge);
+            if !design_mode {
+                if let Ok(events) = bridge.同步一轮() {
+                    emit_sync_events(event_tx, ctx, &events);
+                    persist_cache(&cfg.database, bridge);
+                }
             }
         }
     }
@@ -745,7 +783,7 @@ fn handle_admin_action(
         AdminAction::CreateTable { domain, zone, table_name, columns } => {
             handle_create_table(bridge, cfg, perm, domain, zone, table_name, columns, event_tx, ctx);
         }
-        AdminAction::SaveSdb { .. } => {}
+        AdminAction::SaveSdb { .. } | AdminAction::SetDesignMode(_) => {}
     }
 }
 
@@ -1023,6 +1061,9 @@ fn drain_events(app: &mut SheetApp, ctx: &egui::Context) {
                 app.sheetdb.admin.users = users;
                 app.sheetdb.admin.policies = policies;
             }
+            WorkerEvent::DesignModeChanged(on) => {
+                app.sheetdb.design_mode = on;
+            }
             WorkerEvent::Log(line) => app.sheetdb.push_log(line),
             WorkerEvent::Toast(msg) => app.toast = Some((msg, crate::now_ms())),
             WorkerEvent::Error(err) => {
@@ -1168,6 +1209,23 @@ pub fn ribbon_tab(app: &mut SheetApp, ui: &mut Ui) {
     {
         app.sheetdb.admin.show_admin_dialog = true;
         app.sheetdb.send_admin(AdminAction::Refresh);
+    }
+    if ui
+        .add_enabled_ui(can_publish, |ui| {
+            big_button(
+                ui,
+                Icon::Script,
+                if app.sheetdb.design_mode { "退出\n设计" } else { "设计\n模式" },
+                "管理员专用：解锁第 2 行并回显服务端公式以便直接编辑，改完点「发布结构」生效",
+                app.sheetdb.design_mode,
+            )
+        })
+        .inner
+        .clicked()
+        && can_publish
+    {
+        let next = !app.sheetdb.design_mode;
+        app.sheetdb.send_admin(AdminAction::SetDesignMode(next));
     }
     if ui
         .add_enabled_ui(can_publish, |ui| big_button(ui, Icon::Script, "发布\n结构", "将新建的非 # 工作表与新增列/公式一键热发布到云端（仅管理员）", false))
